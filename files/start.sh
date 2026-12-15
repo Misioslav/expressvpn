@@ -166,6 +166,7 @@ region_candidates() {
 connect_region() {
     local region="$1"
     local candidate output last_output=""
+    local region_lookup_failed=true
 
     while IFS= read -r candidate; do
         if output=$(expressvpnctl connect "$candidate" 2>&1); then
@@ -175,9 +176,45 @@ connect_region() {
             return 0
         fi
         last_output="$output"
+        if [[ "${output,,}" != *"cannot find region"* ]]; then
+            region_lookup_failed=false
+        fi
     done < <(region_candidates "$region")
 
     [[ -n "$last_output" ]] && log "$last_output"
+    # Return 2 only when every candidate failed with a region lookup error.
+    if [[ "$region_lookup_failed" == "true" ]]; then
+        return 2
+    fi
+    return 1
+}
+
+connect_region_with_retries() {
+    local region="$1"
+    local attempts=3
+    local delay=2
+    local attempt
+    local connect_status
+
+    # A missing region may be transient while the CLI loads its region list.
+    for attempt in $(seq 1 "$attempts"); do
+        log "Connect attempt ${attempt}/${attempts} to ${region}..."
+        if connect_region "$region"; then
+            return 0
+        else
+            connect_status=$?
+        fi
+        if [[ "$connect_status" -ne 2 ]]; then
+            log "Unable to connect to ${region}."
+            return 1
+        fi
+        if [[ "$attempt" -lt "$attempts" ]]; then
+            log "Region ${region} was not found; retrying in ${delay}s in case the region list is still loading."
+            sleep "$delay"
+        fi
+    done
+
+    log "Unable to resolve region ${region} after ${attempts} attempts."
     return 1
 }
 
@@ -195,8 +232,7 @@ configure_preferences() {
     if [[ "${SERVER:-smart}" == "smart" ]]; then
         wait_for_smart_location
     fi
-    if ! connect_region "${SERVER:-smart}"; then
-        log "Unable to connect to ${SERVER:-smart}"
+    if ! connect_region_with_retries "${SERVER:-smart}"; then
         exit 1
     fi
     wait_for_connection
