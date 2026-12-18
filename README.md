@@ -175,6 +175,7 @@ Supported values for `PROTOCOL`:
 
 - Network Lock is enabled by default (`NETWORK=on`).
 - If your kernel does not support Network Lock (minimum 4.9), it will be disabled at runtime.
+- Network Lock is applied only after the VPN has connected; it is kept off during the initial connect because it can block the handshake after a restart.
 - `ALLOW_LAN=true` lets LAN traffic through while Network Lock is on.
 - Set `LAN_CIDR` (comma-separated) to add return routes for your LAN subnets.
 
