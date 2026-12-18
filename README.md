@@ -370,6 +370,10 @@ List regions from inside the container:
 expressvpnctl get regions
 ```
 
+### Persisting the login session
+
+`CODE` is only used for the first login. The account session lives in `/opt/expressvpn/etc`; mount a named volume there (`expressvpn-state:/opt/expressvpn/etc`) so recreating the container does not lose it. Login tokens are temporary, so a recreated container without this volume may fail to log in again (`ApiUnauthorizedError`). When the session is already present the startup log shows `Already logged in; skipping activation.` and background mode is still enabled.
+
 ## Troubleshooting
 
 ### VPN stuck reconnecting on Fedora (missing `tun0`)
