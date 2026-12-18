@@ -55,6 +55,12 @@ wait_for_daemon() {
     wait_for_condition 60 2 check_daemon
 }
 
+enable_background() {
+    if ! expressvpnctl background enable >/dev/null 2>&1; then
+        log "Unable to enable expressvpnctl background mode."
+    fi
+}
+
 activate_account() {
     local output
     if [[ -z ${CODE:-} ]]; then
@@ -73,6 +79,7 @@ activate_account() {
         if grep -qi "Already logged into account" <<<"$output"; then
             log "$output"
             log "Already logged in; skipping activation."
+            enable_background
             return
         fi
         log "$output"
@@ -80,9 +87,7 @@ activate_account() {
         exit 1
     fi
     rm -f "${code_file}"
-    if ! expressvpnctl background enable >/dev/null 2>&1; then
-        log "Unable to enable expressvpnctl background mode."
-    fi
+    enable_background
 }
 
 set_protocol() {
