@@ -225,7 +225,8 @@ connect_region_with_retries() {
 
 configure_preferences() {
     set_protocol "${PROTOCOL:-lightwayudp}"
-    bash /expressvpn/uname.sh
+    # Network Lock blocks the initial handshake, so keep it off until connected.
+    expressvpnctl set networklock false >/dev/null 2>&1 || log "Unable to disable network lock before connecting."
     if ! expressvpnctl set allowlan "${ALLOW_LAN:-true}" >/dev/null 2>&1; then
         log "Unable to set allowlan to ${ALLOW_LAN:-true}"
     fi
@@ -241,6 +242,7 @@ configure_preferences() {
         exit 1
     fi
     wait_for_connection
+    bash /expressvpn/uname.sh
     if ! expressvpnctl set autoconnect true >/dev/null 2>&1; then
         log "Unable to set autoconnect to true"
     fi
