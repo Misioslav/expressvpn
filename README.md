@@ -221,7 +221,7 @@ https://github.com/kavehtehrani/cloudflare-speed-cli
 The DNS leak test script is using:
 https://github.com/macvk/dnsleaktest
 
-The API checks the container's own connection. To check what a browser on your own device exposes (public IP, DNS resolvers and WebRTC leaks), a browser-side test such as https://www.anonymflow.com/en/tools/dns-leak-test can complement it.
+The API checks the container's own connection. To check what a browser on your own device exposes (which DNS resolvers actually answer its queries), a browser-side test such as https://www.anonymflow.com/en/tools/dns-leak-test can complement it.
 
 ### Authentication
 
