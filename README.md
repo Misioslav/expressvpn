@@ -221,6 +221,8 @@ https://github.com/kavehtehrani/cloudflare-speed-cli
 The DNS leak test script is using:
 https://github.com/macvk/dnsleaktest
 
+The API checks the container's own connection. To check what a browser on your own device exposes (which DNS resolvers actually answer its queries), a browser-side test such as https://www.anonymflow.com/en/tools/dns-leak-test can complement it.
+
 ### Authentication
 
 Mount a TOML file at `/expressvpn/config.toml` (or change `AUTH_CONFIG`). Example file: [`example/config.toml.example`](example/config.toml.example).
