@@ -1138,6 +1138,7 @@ class ExpressVPNRuntime:
         if whitelist:
             args.extend(["-w", whitelist])
         if socks_user:
+            args.append("-0")
             args.extend(["-u", socks_user, "-P", socks_pass])
         socks_ip = os.environ.get("SOCKS_IP", "0.0.0.0") or "0.0.0.0"
         socks_port = os.environ.get("SOCKS_PORT", "1080") or "1080"

@@ -179,8 +179,8 @@ Environment variables (defaults shown):
 | SOCKS_PORT | SOCKS port | 1080 |
 | SOCKS_USER | SOCKS username (leave empty or omit for no auth; legacy `NONE` is treated as empty) | (empty) |
 | SOCKS_PASS | SOCKS password (leave empty or omit for no auth; legacy `NONE` is treated as empty) | (empty) |
-| SOCKS_WHITELIST | Comma-separated IPs bypassing auth | (empty) |
-| SOCKS_AUTH_ONCE | Cache auth by IP (`true`/`false`) | false |
+| SOCKS_WHITELIST | Source IPs that bypass authentication entirely (not an allowlist; requires credentials) | (empty) |
+| SOCKS_AUTH_ONCE | Cache auth per source IP (`true`/`false`; risky behind shared/NAT; requires credentials) | false |
 | SOCKS_LOGS | Enable microsocks logs (`true`/`false`) | true |
 
 ### Supervision failure flag
@@ -217,6 +217,13 @@ Enable the SOCKS5 proxy with:
 - Optional auth: set both `SOCKS_USER` and `SOCKS_PASS`
 - Optional whitelist: `SOCKS_WHITELIST=ip1,ip2`
 - Optional cache: `SOCKS_AUTH_ONCE=true`
+
+Access-model notes:
+
+- `SOCKS_WHITELIST` lists source IPs that **bypass authentication**; it is not an allowlist and does not restrict other clients. It requires both `SOCKS_USER` and `SOCKS_PASS` to be configured.
+- `SOCKS_AUTH_ONCE=true` caches successful authentication per source IP. This is risky behind shared or NAT addresses because other clients using the same source IP can be treated as authenticated. It also requires both `SOCKS_USER` and `SOCKS_PASS`.
+- The default bind address `SOCKS_IP=0.0.0.0` is reachable from any network interface where the port is published or shared (for example a Docker bridge). Restrict exposure by setting `SOCKS_IP` to a specific interface address or by limiting published ports.
+- When credentials are configured, microsocks is started with argv scrubbing (`-0`) so the password is not visible in process arguments, and the runtime does not write SOCKS credentials to logs, metrics or state files.
 
 ## Control Server API
 

@@ -753,16 +753,21 @@ else
   fail_case "SOCKS_WHITELIST without credentials fails validation before microsocks launch" "rc=$rc"
 fi
 
-# F-03: SOCKS with user/pass should pass -0 to scrub credentials from argv.
-check_f03_socks_argv_scrub() {
-  reset_logs
-  CODE="test-code" SOCKS="on" SOCKS_USER="alice" SOCKS_PASS="s3cr3t" \
-    bash "$tmp/expressvpn/start.sh" bash -c 'sleep 0.1' >"$tmp/f03.out" 2>&1
-  grep -Fq -- "-0" "$FAKE_MICROSOCKS_LOG"
-}
-expect_defect "F-03" "microsocks launched with -0 to scrub SOCKS credentials from argv" \
-  "start_socks_proxy omits -0, exposing -P password in process arguments" \
-  check_f03_socks_argv_scrub
+# F-03 fixed in E03 3.2: SOCKS with user/pass passes -0 to scrub credentials from argv.
+reset_logs
+set +e
+CODE="test-code" SOCKS="on" SOCKS_IP="127.0.0.1" SOCKS_PORT="19875" \
+  SOCKS_USER="alice" SOCKS_PASS="s3cr3t" \
+  bash "$tmp/expressvpn/start.sh" bash -c 'sleep 0.1' >"$tmp/f03.out" 2>&1
+rc=$?
+set -e
+if [[ "$rc" -eq 0 ]] \
+  && grep -Fq -- "-0" "$FAKE_MICROSOCKS_LOG" \
+  && ! grep -Fq "s3cr3t" "$tmp/f03.out"; then
+  pass_case "microsocks launched with -0 and password absent from logs"
+else
+  fail_case "microsocks launched with -0 and password absent from logs" "rc=$rc args=$(cat "$FAKE_MICROSOCKS_LOG")"
+fi
 
 # F-10(b) fixed in E02 2.1: initial connect timeout fails startup before enabling Network Lock.
 reset_logs
