@@ -1110,15 +1110,17 @@ else
   fail_case "metrics.cgi output check"
 fi
 
-# F-11: Fallback metrics-server.sh relies on /expressvpn/metrics.cgi being executable, but repo files are 100644.
+# F-11 (fixed): fallback metrics-server.sh can execute metrics.cgi without manual chmod +x.
 check_f11_metrics_fallback_exec_perm() {
   local out
   out=$(printf 'GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n' | METRICS_EXPECTED_PATH="/custom.cgi" bash "$tmp/expressvpn/metrics-server.sh")
   grep -Fq '200 OK' <<<"$out"
 }
-expect_defect "F-11" "metrics-server.sh fallback executes metrics.cgi without manual chmod +x" \
-  "files/metrics.cgi is tracked as 100644 and start.sh only chmods the copy under /expressvpn/www, causing 500 Permission denied" \
-  check_f11_metrics_fallback_exec_perm
+if check_f11_metrics_fallback_exec_perm; then
+  pass_case "metrics-server.sh fallback executes metrics.cgi without manual chmod +x"
+else
+  fail_case "metrics-server.sh fallback executes metrics.cgi without manual chmod +x"
+fi
 
 # With +x on staged metrics.cgi, verify metrics-server.sh HTTP routing and CGI header stripping.
 chmod +x "$tmp/expressvpn/metrics.cgi"
@@ -1148,7 +1150,7 @@ else
   fail_case "start.sh rejects METRICS_PATH without .cgi suffix" "rc=$rc"
 fi
 
-# F-06: Stale metrics lock should be recovered so state updates persist.
+# F-06 (fixed): Stale metrics lock is recovered so state updates persist.
 check_f06_stale_metrics_lock_recovery() {
   reset_logs
   mkdir -p "$tmp/tmp/expressvpn-metrics.lock"
@@ -1156,9 +1158,11 @@ check_f06_stale_metrics_lock_recovery() {
   out=$(FAKE_CTL_CONNECTIONSTATE="Connected" bash "$tmp/expressvpn/metrics.cgi")
   grep -Fq 'expressvpn_state_changes_total 1' <<<"$out" && [[ -f "$tmp/tmp/expressvpn-metrics.state" ]]
 }
-expect_defect "F-06" "metrics.cgi recovers stale lock and persists state file" \
-  "pre-existing /tmp/expressvpn-metrics.lock freezes state updates and skips writing state_file" \
-  check_f06_stale_metrics_lock_recovery
+if check_f06_stale_metrics_lock_recovery; then
+  pass_case "metrics.cgi recovers stale lock and persists state file"
+else
+  fail_case "metrics.cgi recovers stale lock and persists state file"
+fi
 
 # ==============================================================================
 # Group E: Healthcheck (files/healthcheck.sh)
