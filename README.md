@@ -171,7 +171,7 @@ Defaults below match the `Dockerfile` defaults or the runtime fallback when a va
 | `HEALTHCHECK` | healthchecks.io ping UUID | (empty) |
 | `METRICS_PROMETHEUS` | Enable the metrics server (`on`/`off`) | `off` |
 | `METRICS_PORT` | Metrics listen port | `9797` |
-| `METRICS_PATH` | Metrics path; must be an absolute path ending in `.cgi` | `/metrics.cgi` |
+| `METRICS_PATH` | Metrics path; must be an absolute path ending in `.cgi` (no `..`, `.`, or empty segments, `?`, `#`, `\`, or control characters) | `/metrics.cgi` |
 | `METRICS_VPN_IF` | Override automatic `tun0` / first `tun*` interface detection | (auto) |
 | `CONTROL_SERVER` | Enable the control API (`on`/`off`) | `off` |
 | `CONTROL_IP` | Control API bind address | `0.0.0.0` |
@@ -398,7 +398,7 @@ curl -X POST -u admin:changeme http://localhost:8000/v1/disconnect
 Enable with `METRICS_PROMETHEUS=on`.
 
 - `METRICS_PORT` defaults to `9797`.
-- `METRICS_PATH` defaults to `/metrics.cgi` and must be an absolute path ending in `.cgi`; startup fails with a clear error otherwise.
+- `METRICS_PATH` defaults to `/metrics.cgi` and must be an absolute path ending in `.cgi` (no `..`, `.`, or empty segments, `?`, `#`, `\`, or control characters, and symlinks/hardlinks cannot escape `/expressvpn/www` or collide with `/expressvpn/metrics.cgi`); startup fails with a clear error otherwise.
 - `METRICS_VPN_IF` overrides automatic VPN interface detection (`tun0`, then the first `tun*` interface reported by `ip -o link show`).
 
 ### Server behavior and state
