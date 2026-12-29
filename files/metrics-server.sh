@@ -61,7 +61,7 @@ main() {
     fi
 
     local metrics
-    if ! metrics=$(/expressvpn/metrics.cgi 2>/dev/null | sed '1,2d'); then
+    if ! metrics=$(REQUEST_METHOD=GET /expressvpn/metrics.cgi 2>/dev/null | sed '1,2d'); then
         send_response "500 Internal Server Error" "text/plain" "failed to generate metrics"
         exit 0
     fi

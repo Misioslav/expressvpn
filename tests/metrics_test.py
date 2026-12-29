@@ -523,6 +523,17 @@ class MetricsServerTests(MetricsTestBase):
                 self.assertIn('expressvpn_vpn_interface_up{interface="tun0"} 1', body)
             finally:
                 conn.close()
+
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            try:
+                conn.request("POST", "/custom.cgi")
+                resp = conn.getresponse()
+                body = resp.read().decode("utf-8", errors="replace")
+                self.assertEqual(resp.status, 405)
+                self.assertIn("method not allowed", body)
+                self.assertNotIn("expressvpn_connection_status", body)
+            finally:
+                conn.close()
         finally:
             proc.terminate()
             try:

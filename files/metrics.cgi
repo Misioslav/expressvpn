@@ -592,6 +592,17 @@ def render_metrics():
 
 
 def main():
+    method = os.environ.get("REQUEST_METHOD", "GET").strip().upper() or "GET"
+    if method != "GET":
+        sys.stdout.write(
+            "Status: 405 Method Not Allowed\r\n"
+            "Content-Type: text/plain\r\n"
+            "Allow: GET\r\n\r\n"
+            "method not allowed"
+        )
+        sys.stdout.flush()
+        return
+
     acquired = False
     token = None
     try:
