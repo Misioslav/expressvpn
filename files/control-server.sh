@@ -672,13 +672,14 @@ run_cloudflare_speed_test() {
 run_control_op() {
     local op="$1"
     shift
-    python3 - "$DESIRED_STATE_FILE" "$op" "$@" <<'PY'
+    python3 - "$DESIRED_STATE_FILE" "$SCRIPT_DIR" "$op" "$@" <<'PY'
 import fcntl, json, os, subprocess, sys, tempfile, time
 from pathlib import Path
 
 path = Path(sys.argv[1])
-op = sys.argv[2]
-args = sys.argv[3:]
+script_dir = sys.argv[2]
+op = sys.argv[3]
+args = sys.argv[4:]
 path.parent.mkdir(parents=True, exist_ok=True)
 control_lock_path = path.with_name(f".{path.name}-control.lock")
 
@@ -756,6 +757,19 @@ with open(control_lock_path, "a+", encoding="utf-8") as op_lock_fh:
                     write_state(True, target=resolved)
                 except Exception as exc:
                     sys.stderr.write(f"[control-server] Failed to update desired state at {path}: {exc}\n")
+                # ExpressVPN 14.4 can reorder evpn.OUTPUT ahead of the DNS whitelist chain
+                # during connect; reassert OUTPUT rule 1 while holding the control lock.
+                try:
+                    sys.dont_write_bytecode = True
+                    if script_dir not in sys.path:
+                        sys.path.insert(0, script_dir)
+                    import supervisor
+
+                    supervisor.ensure_dns_whitelist_position(
+                        log_fn=lambda msg: sys.stderr.write(f"[control-server] {msg}\n")
+                    )
+                except Exception as exc:
+                    sys.stderr.write(f"[control-server] Failed to re-position DNS whitelist chain: {exc}\n")
             print(json.dumps({"success": success, "message": last_output, "server": resolved}))
         elif op == "disconnect":
             # Persist desired_connected=false before disconnecting so the supervisor

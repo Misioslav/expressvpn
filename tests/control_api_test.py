@@ -1214,6 +1214,231 @@ exec "{wrapped_ctl}" "$@"
         finally:
             td.cleanup()
 
+    def test_connect_reasserts_dns_whitelist_position_ahead_of_evpn_output(self) -> None:
+        td, sb, auth_toml = self._stage()
+        try:
+            auth = auth_headers()
+            output_file = sb["tmp"] / "iptables_output_rules"
+            chain_file = sb["tmp"] / "iptables_dns_chain"
+            iptables_log = sb["logs"] / "iptables.log"
+            ip6tables_log = sb["logs"] / "ip6tables.log"
+
+            _write_exec(
+                sb["bin"] / "iptables",
+                f"""#!/usr/bin/env bash
+printf '%s\\n' "$*" >> "{iptables_log}"
+output_file="{output_file}"
+chain_file="{chain_file}"
+case "${{1:-}}" in
+  -S)
+    if [[ "${{2:-}}" == "xvpn_dns_ip_exceptions" ]]; then
+      [[ -f "$chain_file" ]] && exit 0
+      exit 1
+    fi
+    if [[ "${{2:-}}" == "OUTPUT" ]]; then
+      [[ -f "$output_file" ]] && cat "$output_file"
+      exit 0
+    fi
+    exit 0
+    ;;
+  -C)
+    if [[ "${{2:-}}" == "OUTPUT" && "${{3:-}}" == "-j" ]]; then
+      target="${{4:-}}"
+      [[ -f "$output_file" ]] && grep -Fxq -- "-j $target" "$output_file" && exit 0
+      exit 1
+    fi
+    exit 1
+    ;;
+  -D)
+    if [[ "${{2:-}}" == "OUTPUT" && "${{3:-}}" == "-j" ]]; then
+      target="${{4:-}}"
+      [[ -f "$output_file" ]] || exit 1
+      python3 - "$output_file" "-j $target" <<'PY'
+import sys
+from pathlib import Path
+path = Path(sys.argv[1])
+rule = sys.argv[2]
+lines = [line for line in path.read_text(encoding="utf-8").splitlines() if line]
+try:
+    idx = lines.index(rule)
+except ValueError:
+    raise SystemExit(1)
+del lines[idx]
+path.write_text(("\\n".join(lines) + "\\n") if lines else "", encoding="utf-8")
+PY
+      exit $?
+    fi
+    exit 1
+    ;;
+  -I)
+    if [[ "${{2:-}}" == "OUTPUT" ]]; then
+      pos="${{3:-1}}"
+      if [[ "$pos" == "-j" ]]; then
+        pos=1
+        target="${{4:-}}"
+      else
+        target="${{5:-}}"
+      fi
+      python3 - "$output_file" "$pos" "-j $target" <<'PY'
+import sys
+from pathlib import Path
+path = Path(sys.argv[1])
+pos = max(1, int(sys.argv[2])) - 1
+rule = sys.argv[3]
+lines = [line for line in path.read_text(encoding="utf-8").splitlines() if line] if path.exists() else []
+lines.insert(min(pos, len(lines)), rule)
+path.write_text("\\n".join(lines) + "\\n", encoding="utf-8")
+PY
+      exit 0
+    fi
+    exit 0
+    ;;
+  *) exit 0 ;;
+esac
+""",
+            )
+            _write_exec(
+                sb["bin"] / "ip6tables",
+                f"""#!/usr/bin/env bash
+printf '%s\\n' "$*" >> "{ip6tables_log}"
+exit 0
+""",
+            )
+
+            # Simulate ExpressVPN 14.4 reordering evpn.OUTPUT ahead of xvpn_dns_ip_exceptions
+            # (and leaving a duplicate jump rule) on connect.
+            real_ctl = sb["bin"] / "expressvpnctl"
+            wrapped_ctl = sb["bin"] / "expressvpnctl.real"
+            real_ctl.rename(wrapped_ctl)
+            _write_exec(
+                real_ctl,
+                f"""#!/usr/bin/env bash
+if [[ "${{1:-}}" == "connect" ]]; then
+  if [[ "${{FAKE_CTL_CONNECT_FAIL:-0}}" == "1" ]]; then
+    echo "simulated connect failure" >&2
+    exit 1
+  fi
+  if [[ -n "${{FAKE_REORDER_RULES:-}}" ]]; then
+    printf '%b' "$FAKE_REORDER_RULES" > "{output_file}"
+  fi
+fi
+exec "{wrapped_ctl}" "$@"
+""",
+            )
+
+            def read_output_rules() -> list[str]:
+                if not output_file.exists():
+                    return []
+                return [line for line in output_file.read_text(encoding="utf-8").splitlines() if line]
+
+            # Disconnect then connect with mixed IPv4 + IPv6 WHITELIST_DNS.
+            chain_file.touch()
+            output_file.write_text("-j xvpn_dns_ip_exceptions\n-j evpn.OUTPUT\n", encoding="utf-8")
+            status, _, data, _ = self._run(
+                sb,
+                auth_toml,
+                build_request("POST", "/v1/disconnect", headers=auth),
+                WHITELIST_DNS="1.1.1.1,2606:4700:4700::1111",
+                FAKE_REORDER_RULES="-j evpn.OUTPUT\\n-j xvpn_dns_ip_exceptions\\n-j xvpn_dns_ip_exceptions\\n",
+            )
+            self.assertEqual(status, 200, msg=data)
+            self.assertTrue(data.get("success"))
+
+            body = b'{"server":"smart"}'
+            status, _, data, proc = self._run(
+                sb,
+                auth_toml,
+                build_request(
+                    "POST",
+                    "/v1/connect",
+                    headers=[*auth, ("Content-Length", str(len(body)))],
+                    body=body,
+                ),
+                WHITELIST_DNS="1.1.1.1,2606:4700:4700::1111",
+                FAKE_REORDER_RULES="-j evpn.OUTPUT\\n-j xvpn_dns_ip_exceptions\\n-j xvpn_dns_ip_exceptions\\n",
+            )
+            self.assertEqual(status, 200, msg=f"{data!r} stderr={proc.stderr!r}")
+            self.assertTrue(data.get("success"))
+            rules = read_output_rules()
+            self.assertEqual(rules, ["-j xvpn_dns_ip_exceptions", "-j evpn.OUTPUT"])
+            self.assertEqual(rules.count("-j xvpn_dns_ip_exceptions"), 1)
+            self.assertFalse(ip6tables_log.exists(), "ip6tables must never be called")
+
+            # Empty WHITELIST_DNS skips iptables repositioning.
+            iptables_log.write_text("", encoding="utf-8")
+            status, _, data, _ = self._run(
+                sb,
+                auth_toml,
+                build_request("POST", "/v1/connect", headers=auth),
+                WHITELIST_DNS="",
+                FAKE_REORDER_RULES="-j evpn.OUTPUT\\n-j xvpn_dns_ip_exceptions\\n",
+            )
+            self.assertEqual(status, 200, msg=data)
+            self.assertEqual(read_output_rules(), ["-j evpn.OUTPUT", "-j xvpn_dns_ip_exceptions"])
+            self.assertEqual(iptables_log.read_text(encoding="utf-8").strip(), "")
+
+            # IPv6-only WHITELIST_DNS skips iptables and ip6tables.
+            iptables_log.write_text("", encoding="utf-8")
+            status, _, data, _ = self._run(
+                sb,
+                auth_toml,
+                build_request("POST", "/v1/connect", headers=auth),
+                WHITELIST_DNS="2606:4700:4700::1111",
+                FAKE_REORDER_RULES="-j evpn.OUTPUT\\n-j xvpn_dns_ip_exceptions\\n",
+            )
+            self.assertEqual(status, 200, msg=data)
+            self.assertEqual(read_output_rules(), ["-j evpn.OUTPUT", "-j xvpn_dns_ip_exceptions"])
+            self.assertEqual(iptables_log.read_text(encoding="utf-8").strip(), "")
+            self.assertFalse(ip6tables_log.exists())
+
+            # Missing chain skips gracefully and still returns 200.
+            chain_file.unlink()
+            iptables_log.write_text("", encoding="utf-8")
+            status, _, data, _ = self._run(
+                sb,
+                auth_toml,
+                build_request("POST", "/v1/connect", headers=auth),
+                WHITELIST_DNS="1.1.1.1",
+                FAKE_REORDER_RULES="-j evpn.OUTPUT\\n",
+            )
+            self.assertEqual(status, 200, msg=data)
+            self.assertEqual(read_output_rules(), ["-j evpn.OUTPUT"])
+            self.assertNotIn("-I OUTPUT", iptables_log.read_text(encoding="utf-8"))
+
+            # Missing iptables binary skips gracefully and still returns 200.
+            chain_file.touch()
+            no_iptables_path = path_without(sb, "iptables")
+            (sb["bin"] / "iptables").rename(sb["tmp"] / "iptables.disabled")
+            try:
+                status, _, data, _ = self._run(
+                    sb,
+                    auth_toml,
+                    build_request("POST", "/v1/connect", headers=auth),
+                    WHITELIST_DNS="1.1.1.1",
+                    PATH=no_iptables_path,
+                    FAKE_REORDER_RULES="-j evpn.OUTPUT\\n-j xvpn_dns_ip_exceptions\\n",
+                )
+            finally:
+                (sb["tmp"] / "iptables.disabled").rename(sb["bin"] / "iptables")
+            self.assertEqual(status, 200, msg=data)
+            self.assertEqual(read_output_rules(), ["-j evpn.OUTPUT", "-j xvpn_dns_ip_exceptions"])
+
+            # Failed connect (502) does not touch OUTPUT ordering.
+            iptables_log.write_text("", encoding="utf-8")
+            output_file.write_text("-j evpn.OUTPUT\n-j xvpn_dns_ip_exceptions\n", encoding="utf-8")
+            status, _, data, _ = self._run(
+                sb,
+                auth_toml,
+                build_request("POST", "/v1/connect", headers=auth),
+                WHITELIST_DNS="1.1.1.1",
+                FAKE_CTL_CONNECT_FAIL="1",
+            )
+            self.assertEqual(status, 502, msg=data)
+            self.assertEqual(read_output_rules(), ["-j evpn.OUTPUT", "-j xvpn_dns_ip_exceptions"])
+            self.assertEqual(iptables_log.read_text(encoding="utf-8").strip(), "")
+        finally:
+            td.cleanup()
+
     def test_connect_after_disconnect_coordinates_with_overlapping_supervisor_tick(self) -> None:
         td, sb, auth_toml = self._stage()
         try:

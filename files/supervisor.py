@@ -207,6 +207,55 @@ def region_candidates(region: str) -> list[str]:
     return candidates
 
 
+def _has_ipv4_dns_whitelist(dns_list: str) -> bool:
+    for addr in re.split(r"[\s,]+", dns_list.strip()):
+        if not addr:
+            continue
+        try:
+            if ipaddress.ip_address(addr).version == 6:
+                continue
+        except ValueError:
+            pass
+        return True
+    return False
+
+
+def ensure_dns_whitelist_position(
+    whitelist_dns: str | None = None,
+    *,
+    chain_name: str = DNS_CHAIN_NAME,
+    log_fn: Callable[[str], None] = log,
+) -> bool:
+    """Ensure the IPv4 DNS whitelist chain jumps from OUTPUT rule 1."""
+    dns_list = os.environ.get("WHITELIST_DNS", "") if whitelist_dns is None else whitelist_dns
+    if not _has_ipv4_dns_whitelist(dns_list):
+        return False
+    if shutil.which("iptables") is None:
+        return False
+    try:
+        if _run_cmd(["iptables", "-S", chain_name], timeout=5.0).returncode != 0:
+            return False
+        for _ in range(10):
+            if _run_cmd(["iptables", "-C", "OUTPUT", "-j", chain_name], timeout=5.0).returncode != 0:
+                break
+            if _run_cmd(["iptables", "-D", "OUTPUT", "-j", chain_name], timeout=5.0).returncode != 0:
+                if _run_cmd(["iptables", "-C", "OUTPUT", "-j", chain_name], timeout=5.0).returncode == 0:
+                    log_fn(f"Failed to re-position DNS whitelist chain {chain_name} at OUTPUT 1.")
+                    return False
+                break
+        else:
+            if _run_cmd(["iptables", "-C", "OUTPUT", "-j", chain_name], timeout=5.0).returncode == 0:
+                log_fn(f"Failed to remove duplicate OUTPUT jumps for DNS whitelist chain {chain_name}.")
+                return False
+        if _run_cmd(["iptables", "-I", "OUTPUT", "1", "-j", chain_name], timeout=5.0).returncode != 0:
+            log_fn(f"Failed to re-position DNS whitelist chain {chain_name} at OUTPUT 1.")
+            return False
+        return True
+    except (OSError, subprocess.SubprocessError):
+        log_fn(f"Failed to re-position DNS whitelist chain {chain_name} at OUTPUT 1.")
+        return False
+
+
 def _run_cmd(
     argv: list[str],
     *,
@@ -904,22 +953,7 @@ class ExpressVPNRuntime:
         raise SystemExit(1)
 
     def ensure_dns_whitelist_position(self) -> None:
-        if not os.environ.get("WHITELIST_DNS", ""):
-            return
-        if shutil.which("iptables") is None:
-            return
-        try:
-            if _run_cmd(["iptables", "-S", DNS_CHAIN_NAME], timeout=5.0).returncode != 0:
-                return
-            for _ in range(10):
-                if _run_cmd(["iptables", "-C", "OUTPUT", "-j", DNS_CHAIN_NAME], timeout=5.0).returncode != 0:
-                    break
-                if _run_cmd(["iptables", "-D", "OUTPUT", "-j", DNS_CHAIN_NAME], timeout=5.0).returncode != 0:
-                    break
-            if _run_cmd(["iptables", "-I", "OUTPUT", "1", "-j", DNS_CHAIN_NAME], timeout=5.0).returncode != 0:
-                log(f"Failed to re-position DNS whitelist chain {DNS_CHAIN_NAME} at OUTPUT 1.")
-        except (OSError, subprocess.SubprocessError):
-            log(f"Failed to re-position DNS whitelist chain {DNS_CHAIN_NAME} at OUTPUT 1.")
+        ensure_dns_whitelist_position()
 
     def wait_for_connection(self, timeout: float | None = None, interval: float | None = None) -> bool:
         if timeout is None:
@@ -1017,9 +1051,8 @@ class ExpressVPNRuntime:
                 log(f"DNS whitelist chain {DNS_CHAIN_NAME} not available; skipping DNS whitelist.")
                 return
 
-            if _run_cmd(["iptables", "-C", "OUTPUT", "-j", DNS_CHAIN_NAME], timeout=5.0).returncode != 0:
-                if _run_cmd(["iptables", "-I", "OUTPUT", "1", "-j", DNS_CHAIN_NAME], timeout=5.0).returncode != 0:
-                    log(f"Failed to attach DNS whitelist chain {DNS_CHAIN_NAME} to OUTPUT.")
+            if _has_ipv4_dns_whitelist(dns_list):
+                self.ensure_dns_whitelist_position()
 
             for addr in re.split(r"[\s,]+", dns_list.strip()):
                 if not addr:

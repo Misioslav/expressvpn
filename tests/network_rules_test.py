@@ -466,6 +466,139 @@ esac
             self.assertTrue(any("-p tcp -m tcp --dport 53" in line for line in rules))
             self.assertTrue(self.uname_log.exists())
 
+    def test_ensure_dns_whitelist_position_reorders_without_duplicates(self) -> None:
+        output_file = self.logs_dir / "iptables_output_rules"
+        _write_exec(
+            self.bin_dir / "iptables",
+            f"""#!/usr/bin/env bash
+printf '%s\\n' "$*" >> "${{FAKE_IPTABLES_LOG:?}}"
+output_file="{output_file}"
+case "${{1:-}}" in
+  -S)
+    if [[ "${{2:-}}" == "xvpn_dns_ip_exceptions" ]]; then
+      [[ -f "${{FAKE_IPTABLES_CHAIN_FILE:?}}" ]] && exit 0
+      exit 1
+    fi
+    exit 0
+    ;;
+  -C)
+    if [[ "${{2:-}}" == "OUTPUT" && "${{3:-}}" == "-j" ]]; then
+      target="${{4:-}}"
+      [[ -f "$output_file" ]] && grep -Fxq -- "-j $target" "$output_file" && exit 0
+      exit 1
+    fi
+    exit 1
+    ;;
+  -D)
+    if [[ "${{2:-}}" == "OUTPUT" && "${{3:-}}" == "-j" ]]; then
+      if [[ "${{FAKE_IPTABLES_DELETE_FAIL:-0}}" == "1" ]]; then
+        exit 1
+      fi
+      if [[ "${{FAKE_IPTABLES_DELETE_NOOP:-0}}" == "1" ]]; then
+        exit 0
+      fi
+      target="${{4:-}}"
+      [[ -f "$output_file" ]] || exit 1
+      python3 - "$output_file" "-j $target" <<'PY'
+import sys
+from pathlib import Path
+path = Path(sys.argv[1])
+rule = sys.argv[2]
+lines = [line for line in path.read_text(encoding="utf-8").splitlines() if line]
+try:
+    idx = lines.index(rule)
+except ValueError:
+    raise SystemExit(1)
+del lines[idx]
+path.write_text(("\\n".join(lines) + "\\n") if lines else "", encoding="utf-8")
+PY
+      exit $?
+    fi
+    exit 1
+    ;;
+  -I)
+    if [[ "${{2:-}}" == "OUTPUT" ]]; then
+      pos="${{3:-1}}"
+      target="${{5:-}}"
+      python3 - "$output_file" "$pos" "-j $target" <<'PY'
+import sys
+from pathlib import Path
+path = Path(sys.argv[1])
+pos = max(1, int(sys.argv[2])) - 1
+rule = sys.argv[3]
+lines = [line for line in path.read_text(encoding="utf-8").splitlines() if line] if path.exists() else []
+lines.insert(min(pos, len(lines)), rule)
+path.write_text("\\n".join(lines) + "\\n", encoding="utf-8")
+PY
+      exit 0
+    fi
+    exit 0
+    ;;
+  *) exit 0 ;;
+esac
+""",
+        )
+
+        # Moves xvpn_dns_ip_exceptions ahead of evpn.OUTPUT and removes duplicates.
+        output_file.write_text(
+            "-j evpn.OUTPUT\n-j xvpn_dns_ip_exceptions\n-j xvpn_dns_ip_exceptions\n",
+            encoding="utf-8",
+        )
+        with self.runtime_env(WHITELIST_DNS="1.1.1.1,2606:4700:4700::1111") as runtime:
+            self.assertTrue(supervisor.ensure_dns_whitelist_position())
+            # apply_dns_whitelist also reasserts position 1 when already attached behind evpn.OUTPUT.
+            output_file.write_text("-j evpn.OUTPUT\n-j xvpn_dns_ip_exceptions\n", encoding="utf-8")
+            runtime.apply_dns_whitelist()
+
+        rules = [line for line in output_file.read_text(encoding="utf-8").splitlines() if line]
+        self.assertEqual(rules, ["-j xvpn_dns_ip_exceptions", "-j evpn.OUTPUT"])
+        self.assertFalse(self.ip6tables_log.exists())
+
+        # Empty and IPv6-only WHITELIST_DNS skip without touching iptables.
+        for dns_value in ("", " , ", "2606:4700:4700::1111"):
+            with self.subTest(whitelist_dns=dns_value):
+                self.iptables_log.write_text("", encoding="utf-8")
+                output_file.write_text("-j evpn.OUTPUT\n-j xvpn_dns_ip_exceptions\n", encoding="utf-8")
+                with self.runtime_env(WHITELIST_DNS=dns_value):
+                    self.assertFalse(supervisor.ensure_dns_whitelist_position())
+                self.assertEqual(self.iptables_log.read_text(encoding="utf-8").strip(), "")
+                self.assertEqual(
+                    output_file.read_text(encoding="utf-8").splitlines(),
+                    ["-j evpn.OUTPUT", "-j xvpn_dns_ip_exceptions"],
+                )
+
+        # Missing chain returns False cleanly without inserting.
+        self.chain_file.unlink()
+        self.iptables_log.write_text("", encoding="utf-8")
+        output_file.write_text("-j evpn.OUTPUT\n", encoding="utf-8")
+        with self.runtime_env(WHITELIST_DNS="1.1.1.1"):
+            self.assertFalse(supervisor.ensure_dns_whitelist_position())
+        self.assertEqual(output_file.read_text(encoding="utf-8").splitlines(), ["-j evpn.OUTPUT"])
+        self.assertNotIn("-I OUTPUT", self.iptables_log.read_text(encoding="utf-8"))
+        self.chain_file.touch()
+
+        # Failed -D does not insert a duplicate jump rule.
+        output_file.write_text("-j evpn.OUTPUT\n-j xvpn_dns_ip_exceptions\n", encoding="utf-8")
+        logs: list[str] = []
+        with self.runtime_env(WHITELIST_DNS="1.1.1.1", FAKE_IPTABLES_DELETE_FAIL="1"):
+            self.assertFalse(supervisor.ensure_dns_whitelist_position(log_fn=logs.append))
+        self.assertEqual(
+            output_file.read_text(encoding="utf-8").splitlines(),
+            ["-j evpn.OUTPUT", "-j xvpn_dns_ip_exceptions"],
+        )
+        self.assertTrue(any("Failed to re-position DNS whitelist chain" in line for line in logs))
+
+        # No-op -D stops after bounded attempts without duplicating or looping forever.
+        output_file.write_text("-j evpn.OUTPUT\n-j xvpn_dns_ip_exceptions\n", encoding="utf-8")
+        logs.clear()
+        with self.runtime_env(WHITELIST_DNS="1.1.1.1", FAKE_IPTABLES_DELETE_NOOP="1"):
+            self.assertFalse(supervisor.ensure_dns_whitelist_position(log_fn=logs.append))
+        self.assertEqual(
+            output_file.read_text(encoding="utf-8").splitlines(),
+            ["-j evpn.OUTPUT", "-j xvpn_dns_ip_exceptions"],
+        )
+        self.assertTrue(any("duplicate OUTPUT jumps" in line for line in logs))
+
     def test_repeated_reconnect_failures_mark_flag_at_threshold(self) -> None:
         with self.runtime_env(
             FAKE_CTL_CONNECT_FAIL="1",
