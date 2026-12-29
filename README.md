@@ -176,6 +176,7 @@ Defaults below match the `Dockerfile` defaults or the runtime fallback when a va
 | `CONTROL_SERVER` | Enable the control API (`on`/`off`) | `off` |
 | `CONTROL_IP` | Control API bind address | `0.0.0.0` |
 | `CONTROL_PORT` | Control API port | `8000` |
+| `CONTROL_HEALTH_CHECK_INTERVAL` | Seconds between control API listener health probes | `5` |
 | `AUTH_CONFIG` | TOML auth config path | `/expressvpn/config.toml` |
 | `CONTROL_AUTH_TYPE` | Fallback env auth type when `AUTH_CONFIG` is missing: `basic`, `api_key` or `none`; unset fails closed | (unset) |
 | `CONTROL_AUTH_NAME` | Fallback env role name | `env-role` |
