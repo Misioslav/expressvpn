@@ -1,7 +1,7 @@
 # ADR: Runtime Selection for ExpressVPN Container Modernization
 
 - **Date:** 2026-12-29
-- **Status:** Proposed (pending owner-delegated sign-off; do not treat as approved until the decision owner records sign-off)
+- **Status:** Accepted (owner-delegated sign-off recorded 2026-12-29 in the Homelab/meta initiative plan, Meta PR #455)
 - **Repository:** `Misioslav/expressvpn` (evaluated at commit `580c4f2b4b270e6a8d4a66ed718ce22c7243c4aa`)
 - **Tracking reference:** <https://gitea.maykel.me/Homelab/meta/issues/440>
 - **Prototype:** [prototype/runtime-spike/](../../prototype/runtime-spike/)
@@ -218,7 +218,7 @@ Key reasons:
 
 - Keeps Python 3 (`~23.1` MiB installed) in the image rather than reducing to a single static binary.
 - `http.server.ThreadingHTTPServer` is not hardened for hostile public-internet traffic; the control API must enforce explicit socket timeouts, request-line/header/body limits, concurrency bounds, and remain intended for trusted/internal/authenticated networks.
-- **Deliberate breaking security change (E04):** Enabling `CONTROL_SERVER=on` without a valid auth config or explicit `CONTROL_AUTH_TYPE=none` will fail closed (`503` / refuse anonymous access) instead of exposing an unauthenticated control API.
+- **Deliberate breaking security change (E04):** Enabling `CONTROL_SERVER=on` without a valid auth config or explicit `CONTROL_AUTH_TYPE=none` fails closed with a `500` JSON configuration error (or refuses to start) instead of exposing an unauthenticated control API.
 
 ## Migration and Rollback Approach
 
@@ -234,4 +234,4 @@ Key reasons:
 - **Control API (E04):** Enforce fail-closed auth (`CONTROL_AUTH_TYPE=none` explicit opt-in), strict header/body/timeout limits, JSON error responses on all paths, and constant-time credential comparisons.
 - **Supply chain & build safety (E06):** Pin `microsocks` and `cloudflare-speed-cli` with checksums/commits, remove destructive `docker system prune -a -f --volumes` from `expressbuild.sh`, run full Python + shell tests on PRs without secrets, and complete manual live VPN/SOCKS acceptance before release.
 - **Keep `/bin/bash` shim / `jq` / `busybox` / `socat`** until every script and CI smoke check stops invoking them (verify `files/dnsleaktest.sh`, `files/uname.sh`, `scripts/smoke-test.sh`).
-- **Owner sign-off:** Pending. The coordinator should obtain and record dated owner-delegated sign-off in the Meta initiative notes/plan (and update Meta research F-03 with the observed `microsocks -0` behavior) before E02–E05 begin.
+- **Owner sign-off:** Recorded 2026-12-29 in the Homelab/meta initiative plan (Meta PR #455) as owner-delegated sign-off for Python 3 stdlib only with fail-closed control auth, `microsocks` retained with `-0`/validation/supervision, and the documented breaking migration (`CONTROL_AUTH_TYPE=none` required for anonymous access).

@@ -655,6 +655,48 @@ esac
         finally:
             td.cleanup()
 
+    def test_repository_example_auth_config_is_accepted(self) -> None:
+        td, sb, _ = self._stage()
+        try:
+            example_config = Path(__file__).resolve().parents[1] / "example" / "config.toml.example"
+            status, _, data, _ = self._run(
+                sb,
+                example_config,
+                build_request(
+                    "GET",
+                    "/v1/health",
+                    headers=[
+                        (
+                            "Authorization",
+                            "Basic " + base64.b64encode(b"admin:changeme").decode(),
+                        )
+                    ],
+                ),
+            )
+            self.assertEqual(status, 200, msg=data)
+            self.assertEqual(data.get("status"), "ok")
+
+            status, _, data, _ = self._run(
+                sb,
+                example_config,
+                build_request(
+                    "GET",
+                    "/v1/status",
+                    headers=[("X-API-Key", "your-secret-api-key")],
+                ),
+            )
+            self.assertEqual(status, 200, msg=data)
+            self.assertEqual(data.get("connected"), True)
+
+            status, _, data, _ = self._run(
+                sb,
+                example_config,
+                build_request("GET", "/v1/health"),
+            )
+            self.assertEqual(status, 401, msg=data)
+        finally:
+            td.cleanup()
+
     def test_documented_endpoints_and_method_errors(self) -> None:
         td, sb, auth_toml = self._stage()
         try:

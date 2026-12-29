@@ -7,6 +7,7 @@ Container based on [polkaned/expressvpn](https://github.com/polkaned/dockerfiles
 ## Table of Contents
 
 - [Features](#features)
+- [Security fixes and migration notes](#security-fixes-and-migration-notes)
 - [ARM64 support (experimental)](#arm64-support-experimental)
 - [Quickstart (docker run)](#quickstart-docker-run)
 - [Docker Compose](#docker-compose)
@@ -30,11 +31,22 @@ Container based on [polkaned/expressvpn](https://github.com/polkaned/dockerfiles
 - Protocol selection with validation.
 - Network Lock support with optional LAN access and routed subnets.
 - SOCKS5 proxy (microsocks) with auth and whitelist support.
-- Prometheus metrics exporter with `/metrics` or custom `.cgi` path.
+- Prometheus metrics exporter with a configured absolute `.cgi` path (and a `/metrics` alias on the fallback server).
 - Optional control server API to query status and control connections.
 - Healthcheck with optional DDNS/IP validation and healthchecks.io support.
 - DNS whitelist for custom resolvers.
 - Built on `debian:trixie-slim` for `linux/amd64` and `linux/arm64` (experimental, 64-bit ARM only) with updated system packages.
+
+## Security fixes and migration notes
+
+This release hardens runtime behavior; review these changes before upgrading:
+
+- **Control API fails closed:** enabling `CONTROL_SERVER=on` without a valid `AUTH_CONFIG` or `CONTROL_AUTH_TYPE` now returns a `500` JSON configuration error instead of allowing anonymous access. Anonymous access requires the explicit `CONTROL_AUTH_TYPE=none` opt-in (optionally scoped with `CONTROL_AUTH_ROUTES`). Malformed TOML, `roles = []`, unknown auth types and missing role credentials also fail closed. See [Control Server API](#control-server-api).
+- **Control API request validation:** malformed requests or invalid JSON now return JSON `400` errors, oversized requests return `413`, unknown paths return `404`, unsupported methods return `405`, and helper failures return `500`/`502` JSON instead of crashing or returning an empty `200 OK`.
+- **SOCKS validation and credential safety:** `SOCKS_AUTH_ONCE=true` and `SOCKS_WHITELIST` require both `SOCKS_USER` and `SOCKS_PASS`; setting only one credential or an invalid `SOCKS_PORT` stops startup with an error. When credentials are configured, `microsocks` is launched with `-0` argv scrubbing and its listener is health-checked and restarted on failure.
+- **Healthcheck auth header:** an unset or empty `BEARER` no longer sends an `Authorization: Bearer` header to `ipinfo.io`; `HEALTHCHECK` notifications never include it.
+- **Metrics lock recovery:** stale metrics locks are recovered safely and state is replaced atomically; the first scrape or a missing/corrupt state file starts counters and rates at `0`.
+- **Build cleanup:** `expressbuild.sh` no longer runs a destructive system-wide prune; `CLEANUP` only removes the just-loaded image and/or prunes buildx cache as selected.
 
 ## ARM64 support (experimental)
 
@@ -168,20 +180,36 @@ Environment variables (defaults shown):
 | HEALTHCHECK | healthchecks.io UUID | (empty) |
 | METRICS_PROMETHEUS | Enable metrics exporter (`on`/`off`) | off |
 | METRICS_PORT | Metrics port | 9797 |
-| METRICS_PATH | Metrics path (absolute, ends with `.cgi`) | /metrics.cgi |
+| METRICS_PATH | Metrics path (absolute and must end with `.cgi`; startup fails otherwise) | /metrics.cgi |
+| METRICS_VPN_IF | Override automatic `tun0` / first `tun*` VPN interface detection | (auto) |
 | CONTROL_SERVER | Enable control server (`on`/`off`) | off |
 | CONTROL_IP | Control server bind IP | 0.0.0.0 |
 | CONTROL_PORT | Control server port | 8000 |
 | AUTH_CONFIG | Auth config file path | /expressvpn/config.toml |
+| CONTROL_AUTH_TYPE | Fallback role auth type when `AUTH_CONFIG` is missing (`basic`, `api_key`, `none`; unset fails closed) | (unset) |
+| CONTROL_AUTH_NAME | Fallback env role name | env-role |
+| CONTROL_AUTH_USER | Fallback basic auth username | (empty) |
+| CONTROL_AUTH_PASSWORD | Fallback basic auth password | (empty) |
+| CONTROL_API_KEY | Fallback API key | (empty) |
+| CONTROL_AUTH_ROUTES | Comma-separated `METHOD /path` allowlist for the fallback env role | * |
+| CONTROL_MAX_REQUEST_LINE_BYTES | Maximum HTTP request-line size in bytes (control server) | 8192 |
+| CONTROL_MAX_HEADER_BYTES | Maximum total HTTP header size in bytes (control server) | 32768 |
+| CONTROL_MAX_HEADER_COUNT | Maximum HTTP header count (control server) | 100 |
+| CONTROL_MAX_BODY_BYTES | Maximum HTTP request body size in bytes (control server) | 65536 |
+| DNS_LEAK_TIMEOUT | DNS leak test timeout in seconds (control server) | 30 |
 | CLOUDFLARE_SPEED_TIMEOUT | Speed test timeout in seconds (control server) | 120 |
 | SOCKS | Enable SOCKS5 proxy (`on`/`off`) | off |
 | SOCKS_IP | SOCKS bind IP | 0.0.0.0 |
-| SOCKS_PORT | SOCKS port | 1080 |
+| SOCKS_PORT | SOCKS port (1-65535; invalid values stop startup) | 1080 |
 | SOCKS_USER | SOCKS username (leave empty or omit for no auth; legacy `NONE` is treated as empty) | (empty) |
 | SOCKS_PASS | SOCKS password (leave empty or omit for no auth; legacy `NONE` is treated as empty) | (empty) |
 | SOCKS_WHITELIST | Source IPs that bypass authentication entirely (not an allowlist; requires credentials) | (empty) |
 | SOCKS_AUTH_ONCE | Cache auth per source IP (`true`/`false`; risky behind shared/NAT; requires credentials) | false |
-| SOCKS_LOGS | Enable microsocks logs (`true`/`false`) | true |
+| SOCKS_LOGS | Enable microsocks logs (`true`/`false`; `false` adds microsocks `-q`) | true |
+| SOCKS_HEALTH_CHECK_INTERVAL | Seconds between SOCKS listener health probes | 5 |
+| SOCKS_START_TIMEOUT | Seconds to wait for the SOCKS listener at startup | 3 |
+
+Advanced runtime tuning (optional): `DESIRED_STATE_FILE` (default `/tmp/expressvpn/desired-state.json`, shared supervisor/control-server desired-state file), `CONNECT_TIMEOUT` (30 seconds), `SERVICE_RESTART_BACKOFF_BASE` (0.5 seconds), `SERVICE_RESTART_MAX_BACKOFF` (15 seconds), `SERVICE_FAILURE_THRESHOLD` (3), `SERVICE_STABLE_UPTIME` (30 seconds), and `SHUTDOWN_TIMEOUT` (5 seconds).
 
 ### Supervision failure flag
 
@@ -224,6 +252,8 @@ Access-model notes:
 - `SOCKS_AUTH_ONCE=true` caches successful authentication per source IP. This is risky behind shared or NAT addresses because other clients using the same source IP can be treated as authenticated. It also requires both `SOCKS_USER` and `SOCKS_PASS`.
 - The default bind address `SOCKS_IP=0.0.0.0` is reachable from any network interface where the port is published or shared (for example a Docker bridge). Restrict exposure by setting `SOCKS_IP` to a specific interface address or by limiting published ports.
 - When credentials are configured, microsocks is started with argv scrubbing (`-0`) so the password is not visible in process arguments, and the runtime does not write SOCKS credentials to logs, metrics or state files.
+- Startup validation rejects half-configured credentials (`SOCKS_USER` without `SOCKS_PASS` or vice versa), `SOCKS_AUTH_ONCE=true` or `SOCKS_WHITELIST` without credentials, and `SOCKS_PORT` values outside `1-65535`. Legacy `SOCKS_USER`/`SOCKS_PASS` values equal to `NONE` are treated as empty.
+- The listener is health-checked every `SOCKS_HEALTH_CHECK_INTERVAL` seconds; an unresponsive listener is terminated and restarted with backoff. Startup waits up to `SOCKS_START_TIMEOUT` seconds for the listener to accept connections.
 
 ## Control Server API
 
@@ -258,6 +288,16 @@ https://github.com/kavehtehrani/cloudflare-speed-cli
 The DNS leak test script is using:
 https://github.com/macvk/dnsleaktest
 
+### Request and error behavior
+
+All responses use `Content-Type: application/json`. Request parsing is strict and bounded:
+
+- Header names are matched case-insensitively. `Content-Length` must be a single non-negative integer; malformed, negative, duplicate or `Transfer-Encoding` requests are rejected.
+- Request line, header bytes, header count and body size are limited by the `CONTROL_MAX_*` variables above. Oversized requests return `413` JSON; malformed requests return `400` JSON without crashing the handler.
+- Unknown paths return `404` JSON; known paths with an unsupported method return `405` JSON.
+- Handler or helper failures (invalid DNS leak output, speed-test failure, missing binaries, invalid JSON bodies or subprocess failures) return a JSON error with an appropriate `400`/`500`/`502` status, never an empty `200 OK`.
+- `POST /v1/vpn/settings` accepts `protocol`, `region` and `allow_lan` (`true`/`false` or strings `"true"`/`"false"`) and returns the applied fields. Connect, disconnect and settings updates persist a locked desired-state file shared with the supervisor so reconnects follow the latest request.
+
 ### Authentication
 
 Mount a TOML file at `/expressvpn/config.toml` (or change `AUTH_CONFIG`). Example file: [`example/config.toml.example`](example/config.toml.example).
@@ -265,7 +305,7 @@ Mount a TOML file at `/expressvpn/config.toml` (or change `AUTH_CONFIG`). Exampl
 ```toml
 [[roles]]
 name = "admin"
-routes = ["GET /v1/status", "GET /v1/servers", "GET /v1/dns", "GET /v1/ip", "GET /v1/dnsleak", "GET /v1/speedtest", "POST /v1/connect", "POST /v1/disconnect", "GET /v1/health"]
+routes = ["GET /v1/status", "GET /v1/vpn/status", "GET /v1/vpn/settings", "POST /v1/vpn/settings", "GET /v1/servers", "GET /v1/ip", "GET /v1/publicip/ip", "GET /v1/dns", "GET /v1/dns/status", "GET /v1/dnsleak", "GET /v1/speedtest", "GET /v1/health", "POST /v1/connect", "POST /v1/disconnect"]
 auth = "basic"
 username = "admin"
 password = "changeme"
@@ -275,6 +315,12 @@ name = "api_user"
 routes = ["GET /v1/status", "POST /v1/connect", "POST /v1/disconnect"]
 auth = "apikey"
 apikey = "your-secret-api-key"
+
+# Explicit anonymous access (opt-in; only use on trusted networks):
+# [[roles]]
+# name = "anonymous"
+# routes = ["GET /v1/health"]
+# auth = "none"
 ```
 
 If the config file is missing, a single role can be defined via environment variables:
@@ -292,7 +338,9 @@ Authentication fails closed by default:
 - **Breaking security migration:** anonymous access now requires the explicit `CONTROL_AUTH_TYPE=none` setting (with optional `CONTROL_AUTH_ROUTES` scope). If you previously enabled `CONTROL_SERVER=on` without auth config or credentials, mount a valid `config.toml` or set `CONTROL_AUTH_TYPE=none` explicitly.
 - Malformed or invalid auth configuration, an empty `roles` list, unknown auth types, and missing credentials for the selected auth type fail closed with a clear log message and a `500` JSON `Authentication configuration invalid` response. The config file is re-read per request, so reloading an invalid/empty config never opens access.
 - Use `auth = "basic"` (with `username`/`password`), `auth = "api_key"` or `"apikey"` (with `api_key`/`apikey`), or `auth = "none"` in TOML roles. Route allowlists remain `METHOD /path` entries or `*`; an empty `routes` list allows all routes for that role.
+- Env roles validate the same way: `CONTROL_AUTH_TYPE=basic` requires `CONTROL_AUTH_USER` and `CONTROL_AUTH_PASSWORD`; `api_key` requires `CONTROL_API_KEY`; `none` requires no credentials.
 - Passwords, API keys and authorization headers are never written to request logs.
+- Auth failures return `401` with `WWW-Authenticate: Basic realm="ExpressVPN"` when a basic role matches the route, `403` when no configured role permits the route, and `500` JSON when the configuration is missing or invalid.
 
 Example request:
 
@@ -300,10 +348,11 @@ Example request:
 curl -u admin:changeme http://localhost:8000/v1/status
 ```
 
-For API key auth, send the key with:
+For API key auth, send the key with `X-API-Key` or `Authorization: Bearer`:
 
 ```bash
 curl -H "X-API-Key: your-secret-api-key" http://localhost:8000/v1/status
+curl -H "Authorization: Bearer your-secret-api-key" http://localhost:8000/v1/status
 ```
 
 ### Example usage
@@ -342,15 +391,31 @@ Enable metrics with:
 - `METRICS_PATH=/metrics.cgi` (absolute and must end with `.cgi`)
 - `METRICS_VPN_IF` (optional; overrides automatic `tun0` / first `tun*` interface detection)
 
-Metrics are served at the configured `METRICS_PATH` on the configured port; the
-socat fallback server also accepts the `/metrics` alias. If the embedded `httpd`
-cannot bind the port, the socat fallback server is started.
+`METRICS_PATH` must be an absolute path ending in `.cgi` (default `/metrics.cgi`);
+startup fails with a clear error otherwise. The primary `busybox httpd` server
+serves the configured path. If `httpd` cannot bind or start, the `socat` fallback
+server serves the configured path and also accepts `/metrics` (optionally with a
+query string) as an alias. Both servers return `405` for non-GET requests and
+`404` for unknown paths.
+
+Scrape state is stored atomically in `/tmp/expressvpn-metrics.state` and
+serialized with `/tmp/expressvpn-metrics.lock`; stale locks from dead owners (or
+older than 30 seconds) are recovered safely, and concurrent scrapes do not
+corrupt state. `expressvpn_network_rx_bytes_per_second` and
+`expressvpn_network_tx_bytes_per_second` are computed between consecutive
+successful scrapes that update state (byte delta divided by elapsed whole
+seconds, two decimal places). The first scrape, or a missing/corrupt state file,
+reports rates as `0`.
 
 `expressvpn_vpn_interface_up` uses standard Linux sysfs signals: it is `1` when
 `operstate` is `up`, or when `operstate` is `unknown`/missing and `carrier` is
 `1` (or `flags` has `IFF_UP` and carrier is not `0`). Linux TUN devices often
 report `operstate` as `unknown` while operational; live tunnel observation is
-deferred to manual acceptance.
+deferred to manual acceptance. When no VPN interface is detected, the exporter
+emits `expressvpn_vpn_interface_info{interface=""} 0`,
+`expressvpn_vpn_interface_up{interface=""} 0` and
+`expressvpn_vpn_interface_mtu_bytes{interface=""} 0` instead of the full interface
+metric set.
 
 ### Exported metrics
 
@@ -395,13 +460,26 @@ Import it in Grafana and select your Prometheus datasource to view all exported 
 
 ## Healthcheck
 
-The container healthcheck runs every 2 minutes.
+The Docker `HEALTHCHECK` runs every 2 minutes (30-second start period, 10-second
+timeout, 3 retries) by invoking `files/healthcheck.sh`.
 
-- Set `DDNS` or `IP` to compare against the ExpressVPN public IP.
-- Optional `BEARER` (ipinfo.io token) improves reliability.
-- Optional `HEALTHCHECK` posts status to healthchecks.io.
-
-If `DDNS` or `IP` are not set, the healthcheck is always healthy.
+- If `/tmp/expressvpn/reconnect-failure.flag` exists (written by the supervisor
+  after `RECONNECT_FAILURE_THRESHOLD` consecutive reconnect failures), the
+  healthcheck notifies `/fail` when `HEALTHCHECK` is set and exits `1`.
+- Set `DDNS` or `IP` to compare your public address against the ExpressVPN public
+  IP (`https://ipinfo.io`). `DDNS` takes precedence over `IP`; if `DDNS` is set
+  but empty or cannot be resolved, the healthcheck fails.
+- Optional `BEARER` (ipinfo.io token) is sent as `Authorization: Bearer` to
+  `ipinfo.io` only. An unset or empty `BEARER` omits the Authorization header
+  entirely, and healthchecks.io notifications never include it.
+- If the resolved `DDNS`/`IP` matches the ExpressVPN public IP, the healthcheck
+  notifies `/fail`, disconnects and reconnects to `${SERVER:-smart}`, and exits
+  `1`.
+- Optional `HEALTHCHECK` is a healthchecks.io ping UUID; success pings
+  `https://hc-ping.com/<uuid>` and failures ping `/fail`. When unset, no
+  healthchecks.io requests are made.
+- If `DDNS` is unset and `IP` is unset or empty, the healthcheck exits `0`
+  without external network or `expressvpnctl` calls.
 
 ## DNS Leak Check
 
@@ -478,7 +556,7 @@ PLATFORMS=linux/arm64 ./expressbuild.sh 14.4.0.16799 test-repo latest-arm64 push
 PLATFORMS=linux/arm64 ./expressbuild.sh 14.4.0.16799 test-repo 14.4.0.16799-arm64 push
 ```
 
-Both architecture tag sets coexist in the registry; publishing one does not overwrite the other. `PLATFORMS` and the fifth argument work for `push`; the fifth argument takes precedence. `load` accepts only one platform. Explicitly requesting both platforms builds one multi-architecture manifest under a single tag instead:
+Both architecture tag sets coexist in the registry; publishing one does not overwrite the other. `PLATFORMS` and the fifth argument work for `push`; the fifth argument takes precedence. `load` accepts only one platform. `CLEANUP` controls optional post-build cleanup: `none` (default), `image` (remove the just-loaded local image), `cache` (prune buildx cache only), or `all` (both); it never runs a system-wide prune or removes volumes. Explicitly requesting both platforms builds one multi-architecture manifest under a single tag instead:
 
 ```bash
 PLATFORMS=linux/amd64,linux/arm64 ./expressbuild.sh 14.4.0.16799 test-repo latest push
