@@ -11,6 +11,8 @@ usage() {
   echo "Defaults: tag=latest, action=load, platforms=host architecture for load, linux/amd64 for push"
   echo "Action: 'load' (local single platform) or 'push' (registry)"
   echo "Platforms: comma-separated linux/amd64 and/or linux/arm64 (or PLATFORMS env)"
+  echo "Tags: linux/amd64 uses latest/<version>; linux/arm64 uses separate -arm64 tags; multi-platform push is opt-in"
+  echo "Cleanup: CLEANUP=none (default), 'image' (remove just-loaded image), 'cache' (prune buildx cache), or 'all'"
   exit 1
 }
 
@@ -119,11 +121,43 @@ build_image() {
   docker buildx build "${build_args[@]}" .
 }
 
+validate_cleanup() {
+  case "$1" in
+    none|image|cache|all) ;;
+    *)
+      echo "Unsupported CLEANUP '${1}'. Use 'none', 'image', 'cache', or 'all'." >&2
+      exit 1
+      ;;
+  esac
+}
+
+cleanup_build() {
+  local cleanup="$1" action="$2" image_name="$3"
+  case "$cleanup" in
+    none) ;;
+    image)
+      if [[ "$action" == "load" ]]; then
+        docker image rm "$image_name"
+      fi
+      ;;
+    cache)
+      docker buildx prune -f
+      ;;
+    all)
+      if [[ "$action" == "load" ]]; then
+        docker image rm "$image_name"
+      fi
+      docker buildx prune -f
+      ;;
+  esac
+}
+
 main() {
   [[ $# -lt 2 ]] && usage
 
   local version="$1" repository="$2" tag="${3:-latest}" action="${4:-load}"
   local raw_platforms="${5:-${PLATFORMS:-}}"
+  local cleanup="${CLEANUP:-none}"
 
   case "$action" in
     load|push) ;;
@@ -132,6 +166,8 @@ main() {
       exit 1
       ;;
   esac
+
+  validate_cleanup "$cleanup"
 
   if [[ -z "$raw_platforms" ]]; then
     if [[ "$action" == "push" ]]; then
@@ -155,9 +191,7 @@ main() {
 
   build_image "$version" "$repository" "$tag" "$action" "$platforms"
 
-  if [[ "$action" == "load" ]]; then
-    docker system prune -a -f --volumes
-  fi
+  cleanup_build "$cleanup" "$action" "${repository}/expressvpn:${tag}"
 }
 
 main "$@"
