@@ -300,7 +300,7 @@ Enable the API with `CONTROL_SERVER=on`, `CONTROL_IP=0.0.0.0` and `CONTROL_PORT=
 
 Notes:
 
-- `/v1/dnsleak` runs [`dnsleaktest.sh`](https://github.com/macvk/dnsleaktest) with `DNS_LEAK_TIMEOUT` and returns parsed DNS servers, IP info and conclusion. Failures or invalid output return `502` JSON with `error`, `raw_output` and `timestamp`.
+- `/v1/dnsleak` runs the bundled `/expressvpn/dnsleaktest.sh` (from [`macvk/dnsleaktest`](https://github.com/macvk/dnsleaktest)) with `DNS_LEAK_TIMEOUT` and returns parsed DNS servers, IP info and conclusion. Failures or invalid output return `502` JSON with `error`, `raw_output` and `timestamp`.
 - `/v1/speedtest` runs [`cloudflare-speed-cli`](https://github.com/kavehtehrani/cloudflare-speed-cli) (`--json`) with `CLOUDFLARE_SPEED_TIMEOUT`. A missing binary returns `500`; failures or invalid JSON return `502` JSON.
 - `/v1/ip` uses `BEARER` when set and falls back to unauthenticated `https://ipinfo.io/ip`; fields other than `ip` may be empty when only the fallback is used.
 - `/v1/status` reports the `ip` field from `expressvpnctl get vpnip`. Depending on the client/daemon version this can be `"Unknown"` even while the tunnel is connected; use `/v1/ip` or `/v1/publicip/ip` to check the egress address.
@@ -481,14 +481,13 @@ docker exec expressvpn expressvpnctl get regions
 
 ## DNS leak check
 
-After connecting, ensure dependent containers use the resolver from this container's `/etc/resolv.conf` to avoid DNS leaks. Run a DNS leak test inside the container:
+After connecting, ensure dependent containers use the resolver from this container's `/etc/resolv.conf` to avoid DNS leaks. Run the bundled DNS leak test script inside the container:
 
 ```bash
-docker exec expressvpn bash -c \
-  'curl -fsSL https://raw.githubusercontent.com/macvk/dnsleaktest/refs/heads/master/dnsleaktest.sh | bash -s'
+docker exec expressvpn bash /expressvpn/dnsleaktest.sh
 ```
 
-The control API endpoint `GET /v1/dnsleak` exposes the same check as JSON when the control server is enabled.
+Pass `-i <interface|ip>` to bind the check to a specific interface or source IP. The control API endpoint `GET /v1/dnsleak` exposes the same check as JSON when the control server is enabled.
 
 ## Troubleshooting
 

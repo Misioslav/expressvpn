@@ -102,6 +102,42 @@ class DocsAlignmentTests(unittest.TestCase):
         ):
             self.assertIn(phrase, README)
 
+    def test_dnsleak_docs_use_bundled_script_not_remote_pipe(self) -> None:
+        self.assertTrue((REPO_ROOT / "files" / "dnsleaktest.sh").is_file())
+        self.assertIn("docker exec expressvpn bash /expressvpn/dnsleaktest.sh", README)
+        remote_pipe = re.compile(
+            r"(curl|wget)\s+[^\n|]*https?://[^\n|]*\|[ \t]*(ba)?sh\b",
+            re.IGNORECASE,
+        )
+        checked = [REPO_ROOT / "README.md"]
+        checked.extend(sorted((REPO_ROOT / "docs").glob("*.md")))
+        checked.extend(sorted((REPO_ROOT / "docs").glob("**/*.md")))
+        seen: set[pathlib.Path] = set()
+        for path in checked:
+            if path in seen or not path.is_file():
+                continue
+            seen.add(path)
+            text = path.read_text(encoding="utf-8")
+            self.assertNotIn(
+                "raw.githubusercontent.com/macvk/dnsleaktest",
+                text,
+                f"moving-branch dnsleaktest URL referenced in {path}",
+            )
+            self.assertNotIn(
+                "refs/heads/master",
+                text,
+                f"moving master branch ref referenced in {path}",
+            )
+            self.assertNotIn(
+                "refs/heads/main",
+                text,
+                f"moving main branch ref referenced in {path}",
+            )
+            self.assertIsNone(
+                remote_pipe.search(text),
+                f"remote pipe-to-shell command found in {path}",
+            )
+
     def test_no_obvious_secrets_in_docs_or_examples(self) -> None:
         secret_patterns = (
             re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----"),
