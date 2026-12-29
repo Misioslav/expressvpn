@@ -286,6 +286,14 @@ If the config file is missing, a single role can be defined via environment vari
 - `CONTROL_API_KEY`
 - `CONTROL_AUTH_ROUTES` (comma-separated `METHOD /path`, default `*`)
 
+Authentication fails closed by default:
+
+- When `AUTH_CONFIG` is missing and `CONTROL_AUTH_TYPE` is unset, the control API refuses requests with a `500` JSON configuration error instead of allowing anonymous access.
+- **Breaking security migration:** anonymous access now requires the explicit `CONTROL_AUTH_TYPE=none` setting (with optional `CONTROL_AUTH_ROUTES` scope). If you previously enabled `CONTROL_SERVER=on` without auth config or credentials, mount a valid `config.toml` or set `CONTROL_AUTH_TYPE=none` explicitly.
+- Malformed or invalid auth configuration, an empty `roles` list, unknown auth types, and missing credentials for the selected auth type fail closed with a clear log message and a `500` JSON `Authentication configuration invalid` response. The config file is re-read per request, so reloading an invalid/empty config never opens access.
+- Use `auth = "basic"` (with `username`/`password`), `auth = "api_key"` or `"apikey"` (with `api_key`/`apikey`), or `auth = "none"` in TOML roles. Route allowlists remain `METHOD /path` entries or `*`; an empty `routes` list allows all routes for that role.
+- Passwords, API keys and authorization headers are never written to request logs.
+
 Example request:
 
 ```bash

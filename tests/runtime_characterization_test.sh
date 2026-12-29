@@ -1111,28 +1111,38 @@ else
   fail_case "malformed AUTH_CONFIG TOML fails closed with 500"
 fi
 
-# F-01: Missing AUTH_CONFIG and unset CONTROL_AUTH_TYPE should fail closed, not return 200 OK.
-check_f01_missing_auth_fails_closed() {
-  local out
-  out=$(printf 'GET /v1/health HTTP/1.1\r\nHost: localhost\r\n\r\n' | \
-    env -u CONTROL_AUTH_TYPE AUTH_CONFIG="$tmp/does-not-exist.toml" bash "$tmp/expressvpn/control-server.sh" --handle 2>/dev/null)
-  ! grep -Fq "200 OK" <<<"$out"
-}
-expect_defect "F-01" "control server fails closed when AUTH_CONFIG is missing and no env role is set" \
-  "check_auth returns 0 when ROLE_COUNT==0, serving 200 OK anonymously" \
-  check_f01_missing_auth_fails_closed
+# F-01 fixed in E04 4.2: missing AUTH_CONFIG with no env role fails closed with 500 config error.
+f01_out=$(printf 'GET /v1/health HTTP/1.1\r\nHost: localhost\r\n\r\n' | \
+  env -u CONTROL_AUTH_TYPE AUTH_CONFIG="$tmp/does-not-exist.toml" bash "$tmp/expressvpn/control-server.sh" --handle 2>/dev/null)
+if grep -Fq "HTTP/1.1 500 Internal Server Error" <<<"$f01_out" \
+  && grep -Fq "Authentication configuration missing" <<<"$f01_out" \
+  && ! grep -Fq "200 OK" <<<"$f01_out"; then
+  pass_case "missing AUTH_CONFIG and no env role fails closed with 500 JSON error"
+else
+  fail_case "missing AUTH_CONFIG and no env role fails closed with 500 JSON error" "$f01_out"
+fi
 
-# F-07: Empty roles = [] TOML should fail closed as config error rather than synthesizing blank Basic role -> 401.
-check_f07_empty_roles_config_error() {
-  printf 'roles = []\n' > "$tmp/empty_roles.toml"
-  local out
-  out=$(printf 'GET /v1/health HTTP/1.1\r\nHost: localhost\r\n\r\n' | \
-    AUTH_CONFIG="$tmp/empty_roles.toml" bash "$tmp/expressvpn/control-server.sh" --handle 2>/dev/null)
-  grep -Fq "500 Internal Server Error" <<<"$out"
-}
-expect_defect "F-07" "TOML roles = [] fails closed with 500 config error instead of blank Basic auth role" \
-  "empty parse_output creates 1 blank role and responds with 401 Unauthorized + WWW-Authenticate: Basic" \
-  check_f07_empty_roles_config_error
+f01_none_out=$(printf 'GET /v1/health HTTP/1.1\r\nHost: localhost\r\n\r\n' | \
+  env -u CONTROL_AUTH_USER -u CONTROL_AUTH_PASSWORD -u CONTROL_API_KEY \
+  CONTROL_AUTH_TYPE=none AUTH_CONFIG="$tmp/does-not-exist.toml" \
+  bash "$tmp/expressvpn/control-server.sh" --handle 2>/dev/null)
+if grep -Fq "HTTP/1.1 200 OK" <<<"$f01_none_out"; then
+  pass_case "explicit CONTROL_AUTH_TYPE=none allows anonymous access when explicitly configured"
+else
+  fail_case "explicit CONTROL_AUTH_TYPE=none allows anonymous access when explicitly configured" "$f01_none_out"
+fi
+
+# F-07 fixed in E04 4.2: empty roles = [] TOML fails closed as 500 config error.
+printf 'roles = []\n' > "$tmp/empty_roles.toml"
+f07_out=$(printf 'GET /v1/health HTTP/1.1\r\nHost: localhost\r\n\r\n' | \
+  AUTH_CONFIG="$tmp/empty_roles.toml" bash "$tmp/expressvpn/control-server.sh" --handle 2>/dev/null)
+if grep -Fq "HTTP/1.1 500 Internal Server Error" <<<"$f07_out" \
+  && grep -Fq "Authentication configuration invalid" <<<"$f07_out" \
+  && ! grep -Fq "WWW-Authenticate" <<<"$f07_out"; then
+  pass_case "TOML roles = [] fails closed with 500 config error instead of blank Basic auth role"
+else
+  fail_case "TOML roles = [] fails closed with 500 config error instead of blank Basic auth role" "$f07_out"
+fi
 
 # F-04 fixed in E04 4.1: malformed Content-Length returns 400 JSON without crashing.
 set +e

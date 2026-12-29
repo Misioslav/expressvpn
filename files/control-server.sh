@@ -18,7 +18,7 @@ declare -a ROLE_PASSWORDS=()
 declare -a ROLE_KEYS=()
 declare -a ROLE_ROUTES=()
 ROLE_COUNT=0
-AUTH_CONFIG_MTIME=""
+AUTH_CONFIG_ERROR=""
 
 AUTH_FAILURE_STATUS="401 Unauthorized"
 AUTH_FAILURE_HEADER=""
@@ -190,43 +190,68 @@ load_auth_config() {
     AUTH_CONFIG_ERROR=""
 
     if [[ ! -f "$AUTH_CONFIG" ]]; then
-        local env_auth="${CONTROL_AUTH_TYPE:-}"
-        if [[ -n "$env_auth" ]]; then
-            local routes_input="${CONTROL_AUTH_ROUTES:-*}"
-            local formatted_routes=""
-            IFS=',' read -ra route_parts <<< "$routes_input"
-            if (( ${#route_parts[@]} == 0 )); then
-                route_parts=('*')
-            fi
-            for route in "${route_parts[@]}"; do
-                route="${route#${route%%[![:space:]]*}}"
-                route="${route%${route##*[![:space:]]}}"
-                [[ -z "$route" ]] && continue
-                if [[ -n "$formatted_routes" ]]; then
-                    formatted_routes+=$'\n'
-                fi
-                formatted_routes+="$route"
-            done
-            [[ -z "$formatted_routes" ]] && formatted_routes="*"
-
-            ROLE_NAMES+=("${CONTROL_AUTH_NAME:-env-role}")
-            ROLE_AUTH_TYPES+=("$env_auth")
-            ROLE_USERS+=("${CONTROL_AUTH_USER:-}")
-            ROLE_PASSWORDS+=("${CONTROL_AUTH_PASSWORD:-}")
-            ROLE_KEYS+=("${CONTROL_API_KEY:-}")
-            ROLE_ROUTES+=("$formatted_routes")
-            ROLE_COUNT=1
+        local env_auth_raw="${CONTROL_AUTH_TYPE:-}"
+        if [[ -z "$env_auth_raw" ]]; then
+            log "Authentication configuration missing at $AUTH_CONFIG and CONTROL_AUTH_TYPE is not set"
+            AUTH_CONFIG_ERROR="missing"
+            return 0
         fi
-        return
-    fi
 
-    local mtime
-    mtime=$(stat -c %Y "$AUTH_CONFIG" 2>/dev/null || echo "")
-    if [[ "$mtime" == "$AUTH_CONFIG_MTIME" && "$ROLE_COUNT" -gt 0 ]]; then
-        return
-    fi
+        local env_auth="${env_auth_raw,,}"
+        local env_user="${CONTROL_AUTH_USER:-}"
+        local env_pass="${CONTROL_AUTH_PASSWORD:-}"
+        local env_key="${CONTROL_API_KEY:-}"
+        case "$env_auth" in
+            basic)
+                if [[ -z "$env_user" || -z "$env_pass" ]]; then
+                    log "Invalid env auth configuration: basic requires CONTROL_AUTH_USER and CONTROL_AUTH_PASSWORD"
+                    AUTH_CONFIG_ERROR="env"
+                    return 0
+                fi
+                ;;
+            api_key|apikey)
+                env_auth="api_key"
+                if [[ -z "$env_key" ]]; then
+                    log "Invalid env auth configuration: api_key requires CONTROL_API_KEY"
+                    AUTH_CONFIG_ERROR="env"
+                    return 0
+                fi
+                ;;
+            none)
+                ;;
+            *)
+                log "Invalid env auth configuration: unsupported CONTROL_AUTH_TYPE"
+                AUTH_CONFIG_ERROR="env"
+                return 0
+                ;;
+        esac
 
-    AUTH_CONFIG_MTIME="$mtime"
+        local routes_input="${CONTROL_AUTH_ROUTES:-*}"
+        local formatted_routes=""
+        IFS=',' read -ra route_parts <<< "$routes_input"
+        if (( ${#route_parts[@]} == 0 )); then
+            route_parts=('*')
+        fi
+        for route in "${route_parts[@]}"; do
+            route="${route#${route%%[![:space:]]*}}"
+            route="${route%${route##*[![:space:]]}}"
+            [[ -z "$route" ]] && continue
+            if [[ -n "$formatted_routes" ]]; then
+                formatted_routes+=$'\n'
+            fi
+            formatted_routes+="$route"
+        done
+        [[ -z "$formatted_routes" ]] && formatted_routes="*"
+
+        ROLE_NAMES+=("${CONTROL_AUTH_NAME:-env-role}")
+        ROLE_AUTH_TYPES+=("$env_auth")
+        ROLE_USERS+=("$env_user")
+        ROLE_PASSWORDS+=("$env_pass")
+        ROLE_KEYS+=("$env_key")
+        ROLE_ROUTES+=("$formatted_routes")
+        ROLE_COUNT=1
+        return 0
+    fi
 
     local parse_output
     if ! parse_output=$(python3 - "$AUTH_CONFIG" <<'PY'
@@ -235,32 +260,89 @@ try:
     import tomllib  # Python 3.11+
 except ModuleNotFoundError:  # pragma: no cover - fallback for Debian bullseye
     import tomli as tomllib
+
+
+def fail(message):
+    print("ERROR\t" + message)
+    raise SystemExit(1)
+
+
 path = sys.argv[1]
 try:
     with open(path, "rb") as fh:
         data = tomllib.load(fh)
 except Exception as exc:
-    print(f"ERROR\t{exc}", file=sys.stderr)
-    sys.exit(1)
-roles = data.get("roles", [])
-for role in roles:
-    name = role.get("name", "") or ""
-    auth = role.get("auth", "") or ""
-    username = role.get("username", "") or ""
-    password = role.get("password", "") or ""
-    api_key = role.get("api_key", "") or role.get("apikey", "") or ""
-    routes = role.get("routes") or []
-    encoded_routes = "\x1f".join(routes)
-    print("\x1e".join([name, auth, username, password, api_key, encoded_routes]))
+    fail(f"invalid TOML: {exc}")
+
+if not isinstance(data, dict):
+    fail("configuration root must be a table")
+roles = data.get("roles")
+if not isinstance(roles, list) or not roles:
+    fail("roles must be a non-empty list")
+
+lines = []
+for index, role in enumerate(roles, start=1):
+    if not isinstance(role, dict):
+        fail(f"role #{index} must be a table")
+    name = role.get("name", "")
+    if name is None:
+        name = ""
+    if not isinstance(name, str):
+        fail(f"role #{index}: name must be a string")
+    label = name or f"#{index}"
+
+    auth_raw = role.get("auth", "")
+    if auth_raw is None:
+        auth_raw = ""
+    if not isinstance(auth_raw, str):
+        fail(f"role {label}: auth must be a string")
+    auth = auth_raw.strip().lower()
+    if auth in ("api_key", "apikey"):
+        auth = "api_key"
+    elif auth not in ("basic", "none"):
+        fail(f"role {label}: unsupported auth type")
+
+    username = role.get("username", "")
+    password = role.get("password", "")
+    api_key = role.get("api_key", "")
+    if api_key is None or api_key == "":
+        api_key = role.get("apikey", "")
+    for field_name, value in (("username", username), ("password", password), ("api_key", api_key)):
+        if value is not None and not isinstance(value, str):
+            fail(f"role {label}: {field_name} must be a string")
+    username = username or ""
+    password = password or ""
+    api_key = api_key or ""
+
+    if auth == "basic" and (not username or not password):
+        fail(f"role {label}: basic auth requires username and password")
+    if auth == "api_key" and not api_key:
+        fail(f"role {label}: api_key auth requires api_key")
+
+    routes = role.get("routes")
+    if routes is None:
+        routes = []
+    if not isinstance(routes, list) or any(not isinstance(route, str) for route in routes):
+        fail(f"role {label}: routes must be a list of strings")
+
+    for field in (name, auth, username, password, api_key, *routes):
+        if any(ch in field for ch in ("\x1e", "\x1f", "\n", "\r")):
+            fail(f"role {label}: field contains an unsupported control character")
+    lines.append("\x1e".join([name, auth, username, password, api_key, "\x1f".join(routes)]))
+
+print("\n".join(lines))
 PY
     ); then
-        log "Failed to parse auth configuration at $AUTH_CONFIG"
+        local err_detail="${parse_output%%$'\n'*}"
+        err_detail="${err_detail#ERROR$'\t'}"
+        log "Failed to parse auth configuration at $AUTH_CONFIG${err_detail:+: $err_detail}"
         ROLE_COUNT=0
         AUTH_CONFIG_ERROR="parse"
-        return
+        return 0
     fi
 
     while IFS=$'\x1e' read -r name auth username password api_key routes_line; do
+        [[ -z "$name$auth$username$password$api_key$routes_line" ]] && continue
         ROLE_NAMES+=("$name")
         ROLE_AUTH_TYPES+=("$auth")
         ROLE_USERS+=("$username")
@@ -270,6 +352,13 @@ PY
     done <<< "$parse_output"
 
     ROLE_COUNT=${#ROLE_NAMES[@]}
+    if [[ "$ROLE_COUNT" -eq 0 ]]; then
+        log "Auth configuration at $AUTH_CONFIG produced no roles"
+        ROLE_COUNT=0
+        AUTH_CONFIG_ERROR="parse"
+        return 0
+    fi
+    return 0
 }
 
 role_allows_route() {
@@ -323,13 +412,20 @@ check_auth() {
 
     if [[ -n "$AUTH_CONFIG_ERROR" ]]; then
         AUTH_FAILURE_STATUS="500 Internal Server Error"
-        AUTH_FAILURE_MESSAGE="Authentication configuration invalid"
+        if [[ "$AUTH_CONFIG_ERROR" == "missing" ]]; then
+            AUTH_FAILURE_MESSAGE="Authentication configuration missing"
+        else
+            AUTH_FAILURE_MESSAGE="Authentication configuration invalid"
+        fi
         AUTH_FAILURE_HEADER=""
         return 1
     fi
 
     if [[ "$ROLE_COUNT" -eq 0 ]]; then
-        return 0
+        AUTH_FAILURE_STATUS="500 Internal Server Error"
+        AUTH_FAILURE_MESSAGE="Authentication configuration invalid"
+        AUTH_FAILURE_HEADER=""
+        return 1
     fi
 
     local header_value route_allowed=false failure_header=""
@@ -343,12 +439,12 @@ check_auth() {
         fi
         route_allowed=true
 
-        local auth_type="${ROLE_AUTH_TYPES[idx]}"
+        local auth_type="${ROLE_AUTH_TYPES[idx],,}"
         if [[ "$auth_type" == "apikey" ]]; then
             auth_type="api_key"
         fi
         case "$auth_type" in
-            ""|"basic")
+            "basic")
                 failure_header='WWW-Authenticate: Basic realm="ExpressVPN"'
                 if [[ -z "$header_value" ]]; then
                     continue
