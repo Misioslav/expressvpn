@@ -381,6 +381,103 @@ class SupervisorLifecycleTests(unittest.TestCase):
         self.assertEqual(supervisor.region_candidates("USA New York"), ["usa-new-york", "usa-new-york-1"])
         self.assertEqual(supervisor.region_candidates("germany-frankfurt-1"), ["germany-frankfurt-1"])
 
+    def test_metrics_bind_ip_validation_and_listen_specs(self) -> None:
+        self.assertEqual(str(supervisor._parse_bind_ip("METRICS_IP", None)), "0.0.0.0")
+        self.assertEqual(str(supervisor._parse_bind_ip("METRICS_IP", "")), "0.0.0.0")
+        self.assertEqual(str(supervisor._parse_bind_ip("METRICS_IP", "   ")), "0.0.0.0")
+        self.assertEqual(
+            supervisor._metrics_listen_specs(supervisor._parse_bind_ip("METRICS_IP", None), "9797"),
+            ("0.0.0.0:9797", "TCP-LISTEN:9797,reuseaddr,fork"),
+        )
+        self.assertEqual(
+            supervisor._metrics_listen_specs(supervisor._parse_bind_ip("METRICS_IP", "127.0.0.1"), "9797"),
+            ("127.0.0.1:9797", "TCP-LISTEN:9797,reuseaddr,fork,bind=127.0.0.1"),
+        )
+        self.assertEqual(
+            supervisor._metrics_listen_specs(supervisor._parse_bind_ip("METRICS_IP", "::"), "9797"),
+            ("[::]:9797", "TCP6-LISTEN:9797,reuseaddr,fork"),
+        )
+        self.assertEqual(
+            supervisor._metrics_listen_specs(supervisor._parse_bind_ip("METRICS_IP", "0:0:0:0:0:0:0:1"), "9797"),
+            ("[::1]:9797", "TCP6-LISTEN:9797,reuseaddr,fork,bind=[::1]"),
+        )
+        for bad in ("not-an-ip", "999.0.0.1", "127.0.0.1,reuseaddr", "[::1]", "fe80::1%eth0"):
+            with self.subTest(bad=bad):
+                with self.assertRaisesRegex(ValueError, "METRICS_IP"):
+                    supervisor._parse_bind_ip("METRICS_IP", bad)
+
+    def test_metrics_bind_ip_threaded_to_httpd_and_socat_fallback(self) -> None:
+        cases = [
+            (
+                "default_ipv4",
+                {},
+                "0.0.0.0:19791",
+                "TCP-LISTEN:19791,reuseaddr,fork",
+                False,
+            ),
+            (
+                "custom_ipv4",
+                {"METRICS_IP": "127.0.0.1"},
+                "127.0.0.1:19791",
+                "TCP-LISTEN:19791,reuseaddr,fork,bind=127.0.0.1",
+                True,
+            ),
+            (
+                "custom_ipv6",
+                {"METRICS_IP": "::1"},
+                "[::1]:19791",
+                "TCP6-LISTEN:19791,reuseaddr,fork,bind=[::1]",
+                True,
+            ),
+        ]
+        for label, extra_ip, expected_httpd, expected_socat, expect_bind in cases:
+            with self.subTest(case=label):
+                with tempfile.TemporaryDirectory(prefix="evpn-life-") as td:
+                    sb = stage_sandbox(Path(td))
+                    sb["tun_dir"].mkdir(parents=True, exist_ok=True)
+                    env = base_env(
+                        sb,
+                        METRICS_PROMETHEUS="on",
+                        METRICS_PORT="19791",
+                        FAKE_BUSYBOX_FAIL="1",
+                        **extra_ip,
+                    )
+                    res = subprocess.run(
+                        ["bash", str(sb["expressvpn"] / "start.sh"), "true"],
+                        env=env,
+                        capture_output=True,
+                        text=True,
+                        timeout=15,
+                    )
+                    self.assertEqual(res.returncode, 0, msg=res.stdout + res.stderr)
+                    httpd_line = sb["busybox_log"].read_text(encoding="utf-8").splitlines()[0]
+                    socat_line = sb["socat_log"].read_text(encoding="utf-8").splitlines()[0]
+                    self.assertIn(f"-p {expected_httpd} ", httpd_line)
+                    self.assertIn(f" {expected_socat} EXEC:", socat_line)
+                    if not expect_bind:
+                        self.assertNotIn(",bind=", socat_line)
+
+    def test_metrics_bind_ip_invalid_stops_startup(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="evpn-life-") as td:
+            sb = stage_sandbox(Path(td))
+            env = base_env(
+                sb,
+                METRICS_PROMETHEUS="on",
+                METRICS_PORT="19792",
+                METRICS_IP="127.0.0.1,exec:id",
+            )
+            res = subprocess.run(
+                ["bash", str(sb["expressvpn"] / "start.sh"), "true"],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(res.returncode, 1, msg=res.stdout + res.stderr)
+            self.assertIn("METRICS_IP must be a valid IPv4 or IPv6 address", res.stdout)
+            self.assertFalse(sb["busybox_log"].exists())
+            self.assertFalse(sb["socat_log"].exists())
+
     def test_entrypoint_missing_ctl_and_empty_code(self) -> None:
         with tempfile.TemporaryDirectory(prefix="evpn-life-") as td:
             sb = stage_sandbox(Path(td))

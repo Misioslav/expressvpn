@@ -46,6 +46,7 @@ This runtime hardens behavior that previously failed open or degraded silently:
 - **Healthcheck auth header.** An empty or unset `BEARER` omits the Authorization header entirely when calling `ipinfo.io`; healthchecks.io notifications never include it.
 - **Report-only healthcheck.** On a public IP match, the healthcheck notifies `/fail` when `HEALTHCHECK` is set and exits `1` without calling `expressvpnctl` or writing desired state; the supervisor and control API remain the sole owner of VPN connection state.
 - **Metrics lock recovery.** Stale locks are recovered, state is replaced atomically, concurrent scrapes are serialized, and a missing or corrupt state file resets counters and rates to `0`.
+- **Configurable metrics bind and plain-text transport.** The built-in control API (`CONTROL_IP=0.0.0.0`), SOCKS5 proxy (`SOCKS_IP=0.0.0.0`) and Prometheus metrics endpoint (`METRICS_IP=0.0.0.0`) keep their existing all-interface defaults for compatibility and serve plain HTTP/SOCKS without TLS. Expose only the ports you need, restrict bind addresses when sharing a host or network namespace, and place an external TLS-terminating reverse proxy in front of HTTP endpoints on untrusted networks.
 - **Safe build cleanup.** `CLEANUP` only removes the just-loaded image and/or prunes buildx cache when selected; it never performs a system-wide prune or removes volumes.
 
 See [Building](#building) for the `CLEANUP` options.
@@ -92,6 +93,7 @@ docker run -d \
 - Mount `/opt/expressvpn/etc` as a named volume to keep the ExpressVPN account session across container recreation.
 - Mount the control API auth config at `/expressvpn/config.toml` (or change `AUTH_CONFIG`) when `CONTROL_SERVER=on`. Without it, the control API returns `500` unless you explicitly set `CONTROL_AUTH_TYPE=none`.
 - Ports are optional: remove any publish you do not need. Inbound TCP rules for enabled metrics and control ports are added automatically inside the container.
+- All built-in auxiliary services speak plain HTTP or SOCKS5 without built-in TLS and default to binding on `0.0.0.0`. Restrict bind addresses (`CONTROL_IP`, `SOCKS_IP`, `METRICS_IP`) and published host addresses (for example `-p 127.0.0.1:8000:8000`), and use an external TLS-terminating reverse proxy for untrusted networks.
 
 ### Docker Compose
 
@@ -172,11 +174,12 @@ Defaults below match the `Dockerfile` defaults or the runtime fallback when a va
 | `BEARER` | ipinfo.io token used by the healthcheck and `/v1/ip` | (empty) |
 | `HEALTHCHECK` | healthchecks.io ping UUID | (empty) |
 | `METRICS_PROMETHEUS` | Enable the metrics server (`on`/`off`) | `off` |
+| `METRICS_IP` | Metrics bind address (IPv4 or IPv6 literal, plain HTTP) | `0.0.0.0` |
 | `METRICS_PORT` | Metrics listen port | `9797` |
 | `METRICS_PATH` | Metrics path; must be an absolute path ending in `.cgi` (no `..`, `.`, or empty segments, `?`, `#`, `\`, or control characters) | `/metrics.cgi` |
 | `METRICS_VPN_IF` | Override automatic `tun0` / first `tun*` interface detection | (auto) |
 | `CONTROL_SERVER` | Enable the control API (`on`/`off`) | `off` |
-| `CONTROL_IP` | Control API bind address | `0.0.0.0` |
+| `CONTROL_IP` | Control API bind address (plain HTTP) | `0.0.0.0` |
 | `CONTROL_PORT` | Control API port | `8000` |
 | `CONTROL_HEALTH_CHECK_INTERVAL` | Seconds between control API listener health probes | `5` |
 | `AUTH_CONFIG` | TOML auth config path | `/expressvpn/config.toml` |
@@ -193,7 +196,7 @@ Defaults below match the `Dockerfile` defaults or the runtime fallback when a va
 | `DNS_LEAK_TIMEOUT` | DNS leak test timeout in seconds | `30` |
 | `CLOUDFLARE_SPEED_TIMEOUT` | Speed test timeout in seconds | `120` |
 | `SOCKS` | Enable the SOCKS5 proxy (`on`/`off`) | `off` |
-| `SOCKS_IP` | SOCKS bind address | `0.0.0.0` |
+| `SOCKS_IP` | SOCKS bind address (plain SOCKS5) | `0.0.0.0` |
 | `SOCKS_PORT` | SOCKS port (`1`-`65535`) | `1080` |
 | `SOCKS_USER` | SOCKS username; legacy `NONE` is treated as empty | (empty) |
 | `SOCKS_PASS` | SOCKS password; legacy `NONE` is treated as empty | (empty) |
@@ -270,11 +273,11 @@ Security and validation details:
 - Legacy `SOCKS_USER=NONE` / `SOCKS_PASS=NONE` values are normalized to empty.
 - With credentials, `microsocks` is launched with `-0` so command-line credentials are scrubbed. Credentials are not written to logs, metrics or state files.
 - The SOCKS listener is TCP-probed every `SOCKS_HEALTH_CHECK_INTERVAL` seconds and restarted with backoff if it stops responding. Startup waits up to `SOCKS_START_TIMEOUT` seconds for the listener.
-- The default bind address `SOCKS_IP=0.0.0.0` is reachable wherever the port is published or shared. Restrict exposure with `SOCKS_IP` and port publishing.
+- SOCKS5 itself is unencrypted and the default bind address `SOCKS_IP=0.0.0.0` is reachable wherever the port is published or shared. Expose only needed ports, restrict `SOCKS_IP` and port publishing, and avoid exposing SOCKS5 directly on untrusted networks (use an encrypted tunnel or proxy).
 
 ## Control server API
 
-Enable the API with `CONTROL_SERVER=on`, `CONTROL_IP=0.0.0.0` and `CONTROL_PORT=8000`. Authentication is fail-closed by default.
+Enable the API with `CONTROL_SERVER=on`, `CONTROL_IP=0.0.0.0` and `CONTROL_PORT=8000`. Authentication is fail-closed by default. The built-in API serves plain HTTP without TLS; expose only needed ports, restrict `CONTROL_IP` and port publishing, and place an external TLS-terminating reverse proxy (for example Caddy, nginx or Traefik) in front of it on untrusted networks.
 
 ### Endpoints
 
@@ -398,13 +401,14 @@ curl -X POST -u admin:changeme http://localhost:8000/v1/disconnect
 
 Enable with `METRICS_PROMETHEUS=on`.
 
+- `METRICS_IP` defaults to `0.0.0.0` and must be a valid IPv4 or IPv6 address literal without a zone identifier; invalid values stop startup.
 - `METRICS_PORT` defaults to `9797`.
 - `METRICS_PATH` defaults to `/metrics.cgi` and must be an absolute path ending in `.cgi` (no `..`, `.`, or empty segments, `?`, `#`, `\`, or control characters, and symlinks/hardlinks cannot escape `/expressvpn/www` or collide with `/expressvpn/metrics.cgi`); startup fails with a clear error otherwise.
 - `METRICS_VPN_IF` overrides automatic VPN interface detection (`tun0`, then the first `tun*` interface reported by `ip -o link show`).
 
 ### Server behavior and state
 
-The primary server is `busybox httpd`, serving the configured path. If `httpd` cannot start or bind, the supervisor falls back to a `socat`-fronted `metrics-server.sh` that serves the configured path and also accepts `/metrics` (optionally with a query string) as an alias. Both servers return `405` for non-GET requests and `404` for unknown paths.
+The primary server is `busybox httpd`, listening on `METRICS_IP:METRICS_PORT` (plain HTTP; IPv6 addresses are formatted as `[METRICS_IP]:METRICS_PORT`) and serving the configured path. If `httpd` cannot start or bind, the supervisor falls back to a `socat`-fronted `metrics-server.sh` on the same bind address and port (`TCP6-LISTEN` with `bind=[addr]` for specific IPv6 addresses) that serves the configured path and also accepts `/metrics` (optionally with a query string) as an alias. Both servers return `405` for non-GET requests and `404` for unknown paths. Because metrics are served over plain HTTP without authentication or TLS, expose only needed ports, restrict `METRICS_IP` and port publishing, and terminate TLS at an external reverse proxy if scraping across untrusted networks.
 
 Scrape state is stored atomically in `/tmp/expressvpn-metrics.state` and serialized with `/tmp/expressvpn-metrics.lock`. Stale locks from dead owners (or older than 30 seconds) are recovered safely, and concurrent scrapes do not corrupt state. `expressvpn_network_rx_bytes_per_second` and `expressvpn_network_tx_bytes_per_second` are computed between consecutive successful scrapes that update state (byte delta divided by elapsed whole seconds, two decimal places). The first scrape, or a missing/corrupt state file, reports rates as `0`.
 

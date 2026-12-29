@@ -32,6 +32,7 @@ ENV CODE="code" \
     LAN_CIDR="" \
     PROTOCOL="lightwayudp" \
     METRICS_PROMETHEUS="off" \
+    METRICS_IP="0.0.0.0" \
     METRICS_PORT="9797" \
     METRICS_PATH="/metrics.cgi" \
     CONTROL_SERVER="off" \

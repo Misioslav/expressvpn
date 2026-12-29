@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import contextlib
 import fcntl
+import ipaddress
 import json
 import os
 import re
@@ -260,6 +261,43 @@ def _close_process_log(fh: Any) -> None:
             fh.close()
         except OSError:
             pass
+
+
+def _parse_bind_ip(
+    name: str,
+    raw: str | None,
+    default: str = "0.0.0.0",
+) -> ipaddress.IPv4Address | ipaddress.IPv6Address:
+    candidate = (raw or "").strip() or default
+    if "%" in candidate:
+        raise ValueError(
+            f"{name} must be an IPv4 or IPv6 address without a zone identifier (received: {candidate})"
+        )
+    try:
+        return ipaddress.ip_address(candidate)
+    except ValueError as exc:
+        raise ValueError(
+            f"{name} must be a valid IPv4 or IPv6 address (received: {candidate})"
+        ) from exc
+
+
+def _metrics_listen_specs(bind_addr: ipaddress.IPv4Address | ipaddress.IPv6Address, port: str) -> tuple[str, str]:
+    bind_ip = str(bind_addr)
+    if bind_addr.version == 6:
+        httpd_listen = f"[{bind_ip}]:{port}"
+        socat_listen = (
+            f"TCP6-LISTEN:{port},reuseaddr,fork"
+            if bind_addr.is_unspecified
+            else f"TCP6-LISTEN:{port},reuseaddr,fork,bind=[{bind_ip}]"
+        )
+        return httpd_listen, socat_listen
+    httpd_listen = f"{bind_ip}:{port}"
+    socat_listen = (
+        f"TCP-LISTEN:{port},reuseaddr,fork"
+        if bind_addr.is_unspecified
+        else f"TCP-LISTEN:{port},reuseaddr,fork,bind={bind_ip}"
+    )
+    return httpd_listen, socat_listen
 
 
 def _tcp_probe_address(bind_ip: str) -> str:
@@ -1122,6 +1160,13 @@ class ExpressVPNRuntime:
             return
         port = os.environ.get("METRICS_PORT", "9797")
         path = os.environ.get("METRICS_PATH", "/metrics.cgi")
+        try:
+            metrics_addr = _parse_bind_ip("METRICS_IP", os.environ.get("METRICS_IP"))
+        except ValueError as exc:
+            log(str(exc))
+            raise SystemExit(1)
+        httpd_listen, socat_listen = _metrics_listen_specs(metrics_addr, port)
+
         www_dir = Path(f"{EXPRESSVPN_DIR}/www")
         source = Path(f"{EXPRESSVPN_DIR}/metrics.cgi")
         dest = _validate_metrics_path(path, www_dir, source)
@@ -1130,7 +1175,7 @@ class ExpressVPNRuntime:
         os.chmod(dest, 0o755)
         (www_dir / "httpd.conf").write_text("*.cgi:/bin/bash\n", encoding="utf-8")
 
-        log(f"Starting metrics exporter on port {port} path {path}")
+        log(f"Starting metrics exporter on {httpd_listen} path {path}")
         _remove_file_if_exists(Path(METRICS_HTTPD_LOG))
 
         use_fallback = False
@@ -1144,7 +1189,7 @@ class ExpressVPNRuntime:
                         "httpd",
                         "-f",
                         "-p",
-                        f"0.0.0.0:{port}",
+                        httpd_listen,
                         "-h",
                         str(www_dir),
                         "-c",
@@ -1154,12 +1199,12 @@ class ExpressVPNRuntime:
                 )
                 return proc, fh
             exec_cmd = f"env METRICS_EXPECTED_PATH={shlex.quote(path)} {EXPRESSVPN_DIR}/metrics-server.sh"
-            log(f"Starting metrics fallback server on port {port} via socat")
+            log(f"Starting metrics fallback server on {httpd_listen} via socat")
             return self._spawn_logged(
                 [
                     "socat",
                     "-T30",
-                    f"TCP-LISTEN:{port},reuseaddr,fork",
+                    socat_listen,
                     f"EXEC:{exec_cmd},pipes",
                 ],
                 log_path=METRICS_SOCAT_LOG,
