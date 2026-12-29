@@ -182,6 +182,10 @@ case "${1:-}" in
     printf 'Connected to %s\\n' "$target"
     ;;
   disconnect)
+    if [[ "${FAKE_CTL_DISCONNECT_FAIL:-0}" == "1" ]]; then
+      echo "Disconnect failed" >&2
+      exit 1
+    fi
     if [[ "${FAKE_DISCONNECT_SETS_STATE:-0}" == "1" && -n "${FAKE_CTL_STATE_FILE:-}" ]]; then
       printf 'Disconnected\\n' > "${FAKE_CTL_STATE_FILE}"
     fi

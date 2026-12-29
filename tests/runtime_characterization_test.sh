@@ -988,24 +988,14 @@ else
   fail_case "POST /v1/vpn/settings" "code=$code body=$body"
 fi
 
-# F-05 / handler error status: POST /v1/vpn/settings invalid protocol should return 400 Bad Request (subshell loses UPDATE_STATUS_CODE -> returns 200 OK).
+# F-05 / handler error status: POST /v1/vpn/settings invalid protocol returns 400 Bad Request JSON.
 resp=$(http_call POST /v1/vpn/settings -u admin:test-password -d '{"protocol":"bogus"}')
 code=$(tail -n1 <<<"$resp"); body=$(sed '$d' <<<"$resp")
-if [[ "$code" == "200" ]] && jq -e '.success == false and (.error | contains("Unsupported protocol"))' >/dev/null <<<"$body"; then
-  pass_case "POST /v1/vpn/settings returns error JSON on invalid protocol"
+if [[ "$code" == "400" ]] && jq -e '.success == false and (.error | contains("Unsupported protocol"))' >/dev/null <<<"$body"; then
+  pass_case "POST /v1/vpn/settings invalid protocol returns 400 JSON error"
 else
   fail_case "POST /v1/vpn/settings invalid protocol" "code=$code body=$body"
 fi
-
-check_f05_settings_error_status() {
-  local r c
-  r=$(http_call POST /v1/vpn/settings -u admin:test-password -d '{"protocol":"bogus"}')
-  c=$(tail -n1 <<<"$r")
-  [[ "$c" == "400" ]]
-}
-expect_defect "F-05" "POST /v1/vpn/settings invalid protocol returns HTTP 400 instead of 200 OK" \
-  "command substitution update_body=\$(update_vpn_settings ...) runs in subshell and drops UPDATE_STATUS_CODE" \
-  check_f05_settings_error_status
 
 resp=$(http_call GET /v1/servers -u admin:test-password)
 code=$(tail -n1 <<<"$resp"); body=$(sed '$d' <<<"$resp")
@@ -1144,31 +1134,31 @@ expect_defect "F-07" "TOML roles = [] fails closed with 500 config error instead
   "empty parse_output creates 1 blank role and responds with 401 Unauthorized + WWW-Authenticate: Basic" \
   check_f07_empty_roles_config_error
 
-# F-04: Non-numeric Content-Length should return 400 Bad Request JSON rather than crashing with empty response.
-check_f04_malformed_content_length() {
-  local out
-  set +e
-  out=$(printf 'POST /v1/connect HTTP/1.1\r\nHost: localhost\r\nAuthorization: Basic YWRtaW46dGVzdC1wYXNzd29yZA==\r\nContent-Length: abc\r\n\r\n' | \
-    AUTH_CONFIG="$tmp/config.toml" bash "$tmp/expressvpn/control-server.sh" --handle 2>/dev/null)
-  set -e
-  grep -Fq "400 Bad Request" <<<"$out"
-}
-expect_defect "F-04" "malformed Content-Length returns 400 JSON instead of crashing handler without response" \
-  "(( content_length > 0 )) fails under set -euo pipefail and returns empty response" \
-  check_f04_malformed_content_length
+# F-04 fixed in E04 4.1: malformed Content-Length returns 400 JSON without crashing.
+set +e
+f04_out=$(printf 'POST /v1/connect HTTP/1.1\r\nHost: localhost\r\nAuthorization: Basic YWRtaW46dGVzdC1wYXNzd29yZA==\r\nContent-Length: abc\r\n\r\n' | \
+  AUTH_CONFIG="$tmp/config.toml" bash "$tmp/expressvpn/control-server.sh" --handle 2>/dev/null)
+set -e
+if grep -Fq "HTTP/1.1 400 Bad Request" <<<"$f04_out" \
+  && grep -Fq '"error"' <<<"$f04_out" \
+  && grep -Fq "Content-Type: application/json" <<<"$f04_out"; then
+  pass_case "malformed Content-Length returns 400 JSON error without crashing handler"
+else
+  fail_case "malformed Content-Length returns 400 JSON error without crashing handler" "$f04_out"
+fi
 
-# F-05: Invalid JSON from dnsleaktest.sh should return JSON error instead of empty 200 OK.
-check_f05_dnsleak_invalid_json() {
-  local out
-  set +e
-  out=$(printf 'GET /v1/dnsleak HTTP/1.1\r\nHost: localhost\r\nAuthorization: Basic YWRtaW46dGVzdC1wYXNzd29yZA==\r\n\r\n' | \
-    FAKE_DNSLEAK_INVALID=1 AUTH_CONFIG="$tmp/config.toml" bash "$tmp/expressvpn/control-server.sh" --handle 2>/dev/null)
-  set -e
-  grep -Fq '"error"' <<<"$out" && ! grep -Fq "Content-Length: 0" <<<"$out"
-}
-expect_defect "F-05" "invalid JSON from dnsleaktest.sh returns JSON error instead of empty 200 OK" \
-  "jq fails in run_dns_leak_test subshell and emits HTTP/1.1 200 OK with Content-Length: 0" \
-  check_f05_dnsleak_invalid_json
+# F-05 fixed in E04 4.1: invalid dnsleaktest.sh JSON returns 502 JSON error instead of empty 200.
+set +e
+f05_out=$(printf 'GET /v1/dnsleak HTTP/1.1\r\nHost: localhost\r\nAuthorization: Basic YWRtaW46dGVzdC1wYXNzd29yZA==\r\n\r\n' | \
+  FAKE_DNSLEAK_INVALID=1 AUTH_CONFIG="$tmp/config.toml" bash "$tmp/expressvpn/control-server.sh" --handle 2>/dev/null)
+set -e
+if grep -Fq "HTTP/1.1 502 Bad Gateway" <<<"$f05_out" \
+  && grep -Fq '"error"' <<<"$f05_out" \
+  && ! grep -Fq "Content-Length: 0" <<<"$f05_out"; then
+  pass_case "invalid dnsleaktest.sh JSON returns 502 JSON error instead of empty 200 OK"
+else
+  fail_case "invalid dnsleaktest.sh JSON returns 502 JSON error instead of empty 200 OK" "$f05_out"
+fi
 
 # ==============================================================================
 # Group D: Prometheus metrics (files/metrics.cgi, files/metrics-server.sh, start.sh)

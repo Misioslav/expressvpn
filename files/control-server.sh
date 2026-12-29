@@ -8,6 +8,8 @@ CONTROL_PORT="${CONTROL_PORT:-8000}"
 CONTROL_IP="${CONTROL_IP:-0.0.0.0}"
 AUTH_CONFIG="${AUTH_CONFIG:-/expressvpn/config.toml}"
 DESIRED_STATE_FILE="${DESIRED_STATE_FILE:-$(dirname "/tmp/expressvpn/reconnect-failure.flag")/desired-state.json}"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+HTTP_REQUEST_PARSER="${SCRIPT_DIR}/http_request_parser.py"
 
 declare -a ROLE_NAMES=()
 declare -a ROLE_AUTH_TYPES=()
@@ -22,6 +24,31 @@ AUTH_FAILURE_STATUS="401 Unauthorized"
 AUTH_FAILURE_HEADER=""
 AUTH_FAILURE_MESSAGE="Authentication required"
 
+positive_int_or_default() {
+    local value="${1:-}" fallback="$2"
+    if [[ "$value" =~ ^[1-9][0-9]*$ ]]; then
+        printf '%s' "$value"
+    else
+        printf '%s' "$fallback"
+    fi
+}
+
+MAX_REQUEST_LINE_BYTES=$(positive_int_or_default "${CONTROL_MAX_REQUEST_LINE_BYTES:-}" 8192)
+MAX_HEADER_BYTES=$(positive_int_or_default "${CONTROL_MAX_HEADER_BYTES:-}" 32768)
+MAX_HEADER_COUNT=$(positive_int_or_default "${CONTROL_MAX_HEADER_COUNT:-}" 100)
+MAX_BODY_BYTES=$(positive_int_or_default "${CONTROL_MAX_BODY_BYTES:-}" 65536)
+
+UPDATE_STATUS_CODE="200 OK"
+UPDATE_BODY=""
+DNS_LEAK_STATUS_CODE="200 OK"
+DNS_LEAK_BODY=""
+SPEEDTEST_STATUS_CODE="200 OK"
+SPEEDTEST_BODY=""
+CONNECT_STATUS_CODE="200 OK"
+CONNECT_BODY=""
+DISCONNECT_STATUS_CODE="200 OK"
+DISCONNECT_BODY=""
+
 log() {
     echo "[control-server] $*" >&2
 }
@@ -31,41 +58,46 @@ write_desired_state() {
     local target="$2"
     local protocol="$3"
     python3 - "$DESIRED_STATE_FILE" "$connected" "$target" "$protocol" <<'PY' || log "Failed to update desired state at $DESIRED_STATE_FILE"
-import json, os, sys, tempfile, time
+import fcntl, json, os, sys, tempfile, time
 from pathlib import Path
 
 path = Path(sys.argv[1])
 connected_raw, target_raw, protocol_raw = sys.argv[2:5]
-state = {}
-if path.exists():
-    try:
-        loaded = json.loads(path.read_text(encoding="utf-8"))
-        if isinstance(loaded, dict):
-            state = loaded
-    except Exception:
-        state = {}
-if connected_raw in ("true", "false"):
-    state["desired_connected"] = connected_raw == "true"
-if target_raw:
-    state["target"] = target_raw
-if protocol_raw:
-    state["protocol"] = protocol_raw.lower()
-state["updated_at"] = round(time.time(), 3)
 path.parent.mkdir(parents=True, exist_ok=True)
-fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
-try:
-    with os.fdopen(fd, "w", encoding="utf-8") as fh:
-        json.dump(state, fh, sort_keys=True)
-        fh.write("\n")
-        fh.flush()
-        os.fsync(fh.fileno())
-    os.replace(tmp_name, path)
-except Exception:
+lock_path = path.with_name(f".{path.name}.lock")
+with open(lock_path, "a+", encoding="utf-8") as lock_fh:
+    fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+    state = {}
+    if path.exists():
+        try:
+            loaded = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                state = loaded
+        except Exception:
+            state = {}
+    if connected_raw in ("true", "false"):
+        state["desired_connected"] = connected_raw == "true"
+    if target_raw:
+        state["target"] = target_raw
+    if protocol_raw:
+        state["protocol"] = protocol_raw.lower()
+    state["updated_at"] = round(time.time(), 3)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
     try:
-        os.unlink(tmp_name)
-    except OSError:
-        pass
-    raise
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(state, fh, sort_keys=True)
+            fh.write("\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+    finally:
+        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
 PY
 }
 
@@ -87,6 +119,24 @@ http_response() {
         printf '%s\r\n' "$extra_headers"
     fi
     printf '\r\n%s' "$body"
+}
+
+byte_length() {
+    printf '%s' "$1" | LC_ALL=C wc -c | tr -d ' '
+}
+
+json_error_response() {
+    local status_code="$1"
+    local message="$2"
+    local body
+    body=$(jq -n --arg error "$message" '{error: $error}' 2>/dev/null || printf '{"error":"%s"}' "$message")
+    http_response "$status_code" "application/json" "$body"
+}
+
+is_json_object() {
+    local body="$1"
+    [[ -n "$body" ]] || return 1
+    printf '%s' "$body" | jq -e 'type == "object"' >/dev/null 2>&1
 }
 
 uppercase() {
@@ -242,13 +292,11 @@ role_allows_route() {
 }
 
 extract_auth_value() {
-    local header="$1"
-    printf '%s' "$header" | sed -n 's/^[Aa]uthorization:[[:space:]]*//p'
+    printf '%s' "${1:-}"
 }
 
 extract_api_key() {
-    local header="$1"
-    printf '%s' "$header" | sed -n 's/^[Xx]-[Aa][Pp][Ii]-[Kk]ey:[[:space:]]*//p'
+    printf '%s' "${1:-}"
 }
 
 decode_basic_credentials() {
@@ -435,57 +483,92 @@ get_public_ip() {
 }
 
 run_dns_leak_test() {
+    DNS_LEAK_STATUS_CODE="200 OK"
+    DNS_LEAK_BODY=""
     local raw_result
     local timeout_secs="${DNS_LEAK_TIMEOUT:-30}"
     if ! raw_result=$(timeout -k 5 "$timeout_secs" env DNSLEAK_OUTPUT=json bash /expressvpn/dnsleaktest.sh 2>&1); then
-        jq -n --arg error "DNS leak test failed" \
+        DNS_LEAK_STATUS_CODE="502 Bad Gateway"
+        DNS_LEAK_BODY=$(jq -n --arg error "DNS leak test failed" \
               --arg raw "$raw_result" \
               --arg timestamp "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
-              '{error: $error, raw_output: $raw, timestamp: $timestamp}'
+              '{error: $error, raw_output: $raw, timestamp: $timestamp}')
+        return
+    fi
+
+    if ! printf '%s' "$raw_result" | jq -e . >/dev/null 2>&1; then
+        DNS_LEAK_STATUS_CODE="502 Bad Gateway"
+        DNS_LEAK_BODY=$(jq -n --arg error "DNS leak test returned invalid JSON" \
+              --arg raw "$raw_result" \
+              --arg timestamp "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+              '{error: $error, raw_output: $raw, timestamp: $timestamp}')
         return
     fi
 
     local dns_json ip_info conclusion
-    dns_json=$(printf '%s' "$raw_result" | jq -c '[.[] | select(.type == "dns") | .ip]')
-    ip_info=$(printf '%s' "$raw_result" | jq -c '(.[] | select(.type == "ip")) // {}')
-    conclusion=$(printf '%s' "$raw_result" | jq -r '(.[] | select(.type == "conclusion") | .ip) // ""')
+    if ! dns_json=$(printf '%s' "$raw_result" | jq -c '[.[] | select(.type == "dns") | .ip]') \
+      || ! ip_info=$(printf '%s' "$raw_result" | jq -c '(.[] | select(.type == "ip")) // {}') \
+      || ! conclusion=$(printf '%s' "$raw_result" | jq -r '(.[] | select(.type == "conclusion") | .ip) // ""'); then
+        DNS_LEAK_STATUS_CODE="502 Bad Gateway"
+        DNS_LEAK_BODY=$(jq -n --arg error "DNS leak test output could not be parsed" \
+              --arg raw "$raw_result" \
+              --arg timestamp "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+              '{error: $error, raw_output: $raw, timestamp: $timestamp}')
+        return
+    fi
 
-    jq -n --argjson dns "$dns_json" \
+    DNS_LEAK_BODY=$(jq -n --argjson dns "$dns_json" \
           --argjson ip "$ip_info" \
           --arg conclusion "$conclusion" \
           --arg raw "$raw_result" \
           --arg timestamp "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
-          '{dns_servers_found: $dns, ip_info: $ip, conclusion: $conclusion, raw_output: $raw, timestamp: $timestamp}'
+          '{dns_servers_found: $dns, ip_info: $ip, conclusion: $conclusion, raw_output: $raw, timestamp: $timestamp}')
 }
 
 run_cloudflare_speed_test() {
+    SPEEDTEST_STATUS_CODE="200 OK"
+    SPEEDTEST_BODY=""
     local timeout_secs="${CLOUDFLARE_SPEED_TIMEOUT:-120}"
-    local output json_output
+    local output filtered
 
     if ! command -v cloudflare-speed-cli >/dev/null 2>&1; then
-        jq -n --arg error "cloudflare-speed-cli not installed" '{error: $error}'
+        SPEEDTEST_STATUS_CODE="500 Internal Server Error"
+        SPEEDTEST_BODY=$(jq -n --arg error "cloudflare-speed-cli not installed" '{error: $error}')
         return
     fi
 
     if ! output=$(timeout -k 5 "$timeout_secs" cloudflare-speed-cli --json 2>&1); then
-        jq -n --arg error "cloudflare-speed-cli failed" \
+        SPEEDTEST_STATUS_CODE="502 Bad Gateway"
+        SPEEDTEST_BODY=$(jq -n --arg error "cloudflare-speed-cli failed" \
               --arg raw "$output" \
               --arg timestamp "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
-              '{error: $error, raw_output: $raw, timestamp: $timestamp}'
+              '{error: $error, raw_output: $raw, timestamp: $timestamp}')
         return
     fi
 
-    printf '%s' "$output" | awk '
+    filtered=$(printf '%s' "$output" | awk '
         /^Saved:[[:space:]]/ { exit }
         { print }
-    '
-    return
+    ')
+    if [[ -z "${filtered//[[:space:]]/}" ]] || ! printf '%s' "$filtered" | jq -e . >/dev/null 2>&1; then
+        SPEEDTEST_STATUS_CODE="502 Bad Gateway"
+        SPEEDTEST_BODY=$(jq -n --arg error "cloudflare-speed-cli returned invalid JSON" \
+              --arg raw "$output" \
+              --arg timestamp "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+              '{error: $error, raw_output: $raw, timestamp: $timestamp}')
+        return
+    fi
+
+    SPEEDTEST_BODY="$filtered"
 }
 
 connect_server() {
     local server="$1"
     local output success="false" resolved=""
     local candidate last_output=""
+
+    CONNECT_STATUS_CODE="200 OK"
+    CONNECT_BODY=""
 
     while IFS= read -r candidate; do
         if output=$(expressvpnctl connect "$candidate" 2>&1); then
@@ -499,24 +582,33 @@ connect_server() {
 
     if [[ "$success" == "true" ]]; then
         write_desired_state "true" "$resolved" ""
+    else
+        CONNECT_STATUS_CODE="502 Bad Gateway"
     fi
 
-    jq -n --arg success "$success" \
+    CONNECT_BODY=$(jq -n --arg success "$success" \
           --arg message "$last_output" \
           --arg server "$resolved" \
-          '{success: ($success == "true"), message: $message, server: $server}'
+          '{success: ($success == "true"), message: $message, server: $server}')
+    return 0
 }
 
 disconnect_vpn() {
     local output success="false"
+    DISCONNECT_STATUS_CODE="200 OK"
+    DISCONNECT_BODY=""
+
     if output=$(expressvpnctl disconnect 2>&1); then
         success="true"
         write_desired_state "false" "" ""
+    else
+        DISCONNECT_STATUS_CODE="502 Bad Gateway"
     fi
 
-    jq -n --arg success "$success" \
+    DISCONNECT_BODY=$(jq -n --arg success "$success" \
           --arg message "$output" \
-          '{success: ($success == "true"), message: $message}'
+          '{success: ($success == "true"), message: $message}')
+    return 0
 }
 
 health_status() {
@@ -545,8 +637,6 @@ get_vpn_settings() {
           '{protocol: $protocol, region: $region, allow_lan: $allowlan}'
 }
 
-UPDATE_STATUS_CODE="200 OK"
-
 update_vpn_settings() {
     local body="$1"
     local protocol region allow_lan
@@ -556,21 +646,35 @@ update_vpn_settings() {
     local desired_protocol=""
 
     UPDATE_STATUS_CODE="200 OK"
+    UPDATE_BODY=""
 
     if [[ -z "$body" ]]; then
         UPDATE_STATUS_CODE="400 Bad Request"
-        jq -n --arg error "Missing JSON body" '{success: false, error: $error}'
-        return
+        UPDATE_BODY=$(jq -n --arg error "Missing JSON body" '{success: false, error: $error}')
+        return 0
     fi
 
-    protocol=$(printf '%s' "$body" | jq -r '.protocol // empty' 2>/dev/null || printf '')
-    region=$(printf '%s' "$body" | jq -r '.region // empty' 2>/dev/null || printf '')
-    allow_lan=$(printf '%s' "$body" | jq -r '.allow_lan // empty' 2>/dev/null || printf '')
+    if ! is_json_object "$body"; then
+        UPDATE_STATUS_CODE="400 Bad Request"
+        UPDATE_BODY=$(jq -n --arg error "Invalid JSON body" '{success: false, error: $error}')
+        return 0
+    fi
+
+    if printf '%s' "$body" | jq -e 'has("protocol") and .protocol != null and (.protocol | type) != "string"' >/dev/null 2>&1 \
+      || printf '%s' "$body" | jq -e 'has("region") and .region != null and (.region | type) != "string"' >/dev/null 2>&1; then
+        UPDATE_STATUS_CODE="400 Bad Request"
+        UPDATE_BODY=$(jq -n --arg error "protocol and region must be strings" '{success: false, error: $error}')
+        return 0
+    fi
+
+    protocol=$(printf '%s' "$body" | jq -r 'if has("protocol") then (.protocol // "" | tostring) else empty end' 2>/dev/null || printf '')
+    region=$(printf '%s' "$body" | jq -r 'if has("region") then (.region // "" | tostring) else empty end' 2>/dev/null || printf '')
+    allow_lan=$(printf '%s' "$body" | jq -r 'if has("allow_lan") then (.allow_lan | tostring) else empty end' 2>/dev/null || printf '')
 
     if [[ -z "$protocol" && -z "$region" && -z "$allow_lan" ]]; then
         UPDATE_STATUS_CODE="400 Bad Request"
-        jq -n --arg error "No supported settings provided" '{success: false, error: $error}'
-        return
+        UPDATE_BODY=$(jq -n --arg error "No supported settings provided" '{success: false, error: $error}')
+        return 0
     fi
 
     if [[ -n "$protocol" ]]; then
@@ -579,8 +683,8 @@ update_vpn_settings() {
             auto|lightwayudp|lightwaytcp|openvpnudp|openvpntcp|wireguard) ;;
             *)
                 UPDATE_STATUS_CODE="400 Bad Request"
-                jq -n --arg error "Unsupported protocol: ${protocol}" '{success: false, error: $error}'
-                return
+                UPDATE_BODY=$(jq -n --arg error "Unsupported protocol: ${protocol}" '{success: false, error: $error}')
+                return 0
                 ;;
         esac
         if expressvpnctl set protocol "$protocol" >/dev/null 2>&1; then
@@ -606,8 +710,8 @@ update_vpn_settings() {
         allow_lan="${allow_lan,,}"
         if [[ "$allow_lan" != "true" && "$allow_lan" != "false" ]]; then
             UPDATE_STATUS_CODE="400 Bad Request"
-            jq -n --arg error "allow_lan must be true or false" '{success: false, error: $error}'
-            return
+            UPDATE_BODY=$(jq -n --arg error "allow_lan must be true or false" '{success: false, error: $error}')
+            return 0
         fi
         if expressvpnctl set allowlan "$allow_lan" >/dev/null 2>&1; then
             applied+=("allow_lan")
@@ -626,13 +730,14 @@ update_vpn_settings() {
 
     if ((${#errors[@]} > 0)); then
         UPDATE_STATUS_CODE="500 Internal Server Error"
-        jq -n --argjson errors "$errors_json" --argjson applied "$applied_json" \
-            '{success: false, errors: $errors, applied: $applied}'
-        return
+        UPDATE_BODY=$(jq -n --argjson errors "$errors_json" --argjson applied "$applied_json" \
+            '{success: false, errors: $errors, applied: $applied}')
+        return 0
     fi
 
-    jq -n --argjson applied "$applied_json" --arg region "$region" \
-        '{success: true, applied: $applied, region: $region}'
+    UPDATE_BODY=$(jq -n --argjson applied "$applied_json" --arg region "$region" \
+        '{success: true, applied: $applied, region: $region}')
+    return 0
 }
 
 get_public_ip_short() {
@@ -665,7 +770,7 @@ handle_http_request() {
         local error_body
         error_body=$(jq -n --arg error "$AUTH_FAILURE_MESSAGE" '{error: $error}')
         http_response "$AUTH_FAILURE_STATUS" "application/json" "$error_body" "$AUTH_FAILURE_HEADER"
-        return
+        return 0
     fi
 
     local method_upper
@@ -682,9 +787,8 @@ handle_http_request() {
             http_response "200 OK" "application/json" "$(get_vpn_settings)"
             ;;
         "POST /v1/vpn/settings")
-            local update_body
-            update_body=$(update_vpn_settings "$body")
-            http_response "${UPDATE_STATUS_CODE}" "application/json" "$update_body"
+            update_vpn_settings "$body"
+            http_response "${UPDATE_STATUS_CODE}" "application/json" "${UPDATE_BODY}"
             ;;
         "GET /v1/ip")
             http_response "200 OK" "application/json" "$(get_public_ip)"
@@ -699,10 +803,12 @@ handle_http_request() {
             http_response "200 OK" "application/json" "$(get_dns_status)"
             ;;
         "GET /v1/dnsleak")
-            http_response "200 OK" "application/json" "$(run_dns_leak_test)"
+            run_dns_leak_test
+            http_response "${DNS_LEAK_STATUS_CODE}" "application/json" "${DNS_LEAK_BODY}"
             ;;
         "GET /v1/speedtest")
-            http_response "200 OK" "application/json" "$(run_cloudflare_speed_test)"
+            run_cloudflare_speed_test
+            http_response "${SPEEDTEST_STATUS_CODE}" "application/json" "${SPEEDTEST_BODY}"
             ;;
         "GET /v1/servers")
             http_response "200 OK" "application/json" "$(get_servers)"
@@ -711,63 +817,86 @@ handle_http_request() {
             http_response "200 OK" "application/json" "$(health_status)"
             ;;
         "POST /v1/connect")
+            if [[ -n "$body" ]] && ! is_json_object "$body"; then
+                json_error_response "400 Bad Request" "Invalid JSON body"
+                return 0
+            fi
+            if [[ -n "$body" ]] && printf '%s' "$body" | jq -e 'has("server") and .server != null and (.server | type) != "string"' >/dev/null 2>&1; then
+                json_error_response "400 Bad Request" "server must be a string"
+                return 0
+            fi
             local server="smart"
             if [[ -n "$body" ]]; then
                 local parsed_server
-                parsed_server=$(printf '%s' "$body" | jq -r '.server // empty' 2>/dev/null || printf '')
-                if [[ -n "$parsed_server" && "$parsed_server" != "null" ]]; then
+                parsed_server=$(printf '%s' "$body" | jq -r 'if (.server | type) == "string" then .server else empty end' 2>/dev/null || printf '')
+                if [[ -n "$parsed_server" ]]; then
                     server="$parsed_server"
                 fi
             fi
-            http_response "200 OK" "application/json" "$(connect_server "$server")"
+            connect_server "$server"
+            http_response "${CONNECT_STATUS_CODE}" "application/json" "${CONNECT_BODY}"
             ;;
         "POST /v1/disconnect")
-            http_response "200 OK" "application/json" "$(disconnect_vpn)"
+            if [[ -n "$body" ]] && ! is_json_object "$body"; then
+                json_error_response "400 Bad Request" "Invalid JSON body"
+                return 0
+            fi
+            disconnect_vpn
+            http_response "${DISCONNECT_STATUS_CODE}" "application/json" "${DISCONNECT_BODY}"
             ;;
         *)
-            local error_body
-            error_body=$(jq -n --arg error "Endpoint not found" '{error: $error}')
-            http_response "404 Not Found" "application/json" "$error_body"
+            case "$path" in
+                /v1/status|/v1/vpn/status|/v1/vpn/settings|/v1/ip|/v1/publicip/ip|/v1/dns|/v1/dns/status|/v1/dnsleak|/v1/speedtest|/v1/servers|/v1/health|/v1/connect|/v1/disconnect)
+                    json_error_response "405 Method Not Allowed" "Method not allowed"
+                    ;;
+                *)
+                    local error_body
+                    error_body=$(jq -n --arg error "Endpoint not found" '{error: $error}')
+                    http_response "404 Not Found" "application/json" "$error_body"
+                    ;;
+            esac
             ;;
     esac
+    return 0
 }
 
 handle_connection() {
-    local request_line method path version header_line auth_header="" api_key_header="" content_length=0 body=""
-
-    if ! IFS= read -r request_line; then
-        return
-    fi
-    request_line=${request_line%$'\r'}
-    log "Incoming request: $request_line"
-
-    IFS=' ' read -r method path version <<< "$request_line"
-
-    while IFS= read -r header_line; do
-        header_line=${header_line%$'\r'}
-        [[ -z "$header_line" ]] && break
-        case "$header_line" in
-            [Aa]uthorization:*)
-                auth_header="$header_line"
-                ;;
-            [Xx]-[Aa][Pp][Ii]-[Kk]ey:*)
-                api_key_header="$header_line"
-                ;;
-            [Cc]ontent-[Ll]ength:*)
-                content_length=$(printf '%s' "$header_line" | awk -F': *' 'tolower($1)=="content-length"{print $2}' | tr -d $'\r\n')
-                ;;
-        esac
-    done
-
-    content_length=${content_length:-0}
-
-    if (( content_length > 0 )); then
-        body=$(dd bs=1 count="$content_length" 2>/dev/null || printf '')
+    local parsed_json
+    parsed_json=$(python3 "$HTTP_REQUEST_PARSER" \
+        "$MAX_REQUEST_LINE_BYTES" "$MAX_HEADER_BYTES" "$MAX_HEADER_COUNT" "$MAX_BODY_BYTES" 2>/dev/null || true)
+    if [[ -z "$parsed_json" ]]; then
+        json_error_response "500 Internal Server Error" "Request parsing failed"
+        return 0
     fi
 
-    local response
-    response=$(handle_http_request "${method:-}" "${path:-/}" "$auth_header" "$api_key_header" "$body")
-    printf '%s' "$response"
+    local ok
+    ok=$(jq -r '.ok // false' <<<"$parsed_json" 2>/dev/null || printf 'false')
+    if [[ "$ok" != "true" ]]; then
+        local err_status err_message
+        err_status=$(jq -r '.status // "400 Bad Request"' <<<"$parsed_json" 2>/dev/null || printf '400 Bad Request')
+        err_message=$(jq -r '.message // "Malformed request"' <<<"$parsed_json" 2>/dev/null || printf 'Malformed request')
+        json_error_response "$err_status" "$err_message"
+        return 0
+    fi
+
+    local method path version auth_header api_key_header body body_b64
+    method=$(jq -r '.method // ""' <<<"$parsed_json")
+    path=$(jq -r '.path // "/"' <<<"$parsed_json")
+    version=$(jq -r '.version // ""' <<<"$parsed_json")
+    auth_header=$(jq -r '.authorization // ""' <<<"$parsed_json")
+    api_key_header=$(jq -r '.api_key // ""' <<<"$parsed_json")
+    body_b64=$(jq -r '.body_b64 // ""' <<<"$parsed_json")
+
+    body=""
+    if [[ -n "$body_b64" ]]; then
+        if ! body=$(printf '%s' "$body_b64" | base64 -d 2>/dev/null); then
+            json_error_response "400 Bad Request" "Invalid request body encoding"
+            return 0
+        fi
+    fi
+
+    log "Incoming request: ${method} ${path} ${version}"
+    handle_http_request "$method" "$path" "$auth_header" "$api_key_header" "$body"
 }
 
 start_server() {

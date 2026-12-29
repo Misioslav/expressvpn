@@ -1,0 +1,684 @@
+#!/usr/bin/env python3
+"""Credential-free regression tests for files/control-server.sh.
+
+Exercises strict request parsing/limits, JSON error responses, endpoint
+contracts, route/auth behavior, desired-state coordination and concurrency
+using staged runtime scripts and fake local helpers. No account, TUN device,
+external network or production credentials are required.
+"""
+
+from __future__ import annotations
+
+import base64
+import concurrent.futures
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from typing import Any
+
+TESTS_DIR = Path(__file__).resolve().parent
+if str(TESTS_DIR) not in sys.path:
+    sys.path.insert(0, str(TESTS_DIR))
+
+from supervisor_lifecycle_test import _write_exec, base_env, stage_sandbox  # noqa: E402
+
+AUTH_USER = "admin"
+AUTH_PASS = "test-password"
+AUTH_API_KEY = "test-api-key"
+BASIC_HEADER = "Basic " + base64.b64encode(f"{AUTH_USER}:{AUTH_PASS}".encode()).decode()
+
+
+def build_request(
+    method: str,
+    target: str,
+    *,
+    headers: list[tuple[str, str]] | None = None,
+    body: bytes | str = b"",
+    version: str = "HTTP/1.1",
+) -> bytes:
+    if isinstance(body, str):
+        body = body.encode("utf-8")
+    lines = [f"{method} {target} {version}".encode("ascii")]
+    for name, value in headers or []:
+        lines.append(f"{name}: {value}".encode("latin-1"))
+    lines.append(b"")
+    return b"\r\n".join(lines) + b"\r\n" + body
+
+
+def auth_headers(*, api_key: bool = False) -> list[tuple[str, str]]:
+    if api_key:
+        return [("X-API-Key", AUTH_API_KEY)]
+    return [("Authorization", BASIC_HEADER)]
+
+
+def path_without(sb: dict[str, Path], command: str) -> str:
+    """Build a PATH where the staged bin shadows host helpers and `command` is absent."""
+    entries = [str(sb["bin"])]
+    for entry in os.environ.get("PATH", "").split(":"):
+        if not entry or entry == str(sb["bin"]):
+            continue
+        if (Path(entry) / command).exists():
+            continue
+        entries.append(entry)
+    return ":".join(entries)
+
+
+def parse_response(raw: bytes) -> tuple[int, dict[str, str], Any]:
+    assert b"\r\n\r\n" in raw, f"response missing header terminator: {raw!r}"
+    head, body = raw.split(b"\r\n\r\n", 1)
+    lines = head.decode("latin-1").split("\r\n")
+    status_line = lines[0]
+    parts = status_line.split(" ", 2)
+    assert len(parts) >= 2 and parts[0].startswith("HTTP/1."), f"bad status line: {status_line!r}"
+    status = int(parts[1])
+    headers: dict[str, str] = {}
+    for line in lines[1:]:
+        if ":" in line:
+            name, value = line.split(":", 1)
+            headers[name.strip().lower()] = value.strip()
+    assert headers.get("content-type") == "application/json", f"expected JSON content type, got {headers!r}"
+    data = json.loads(body.decode("utf-8")) if body else None
+    assert isinstance(data, (dict, list)), f"expected JSON body, got {data!r}"
+    return status, headers, data
+
+
+class ControlApiTests(unittest.TestCase):
+    def _stage(self) -> tuple[tempfile.TemporaryDirectory[str], dict[str, Path], Path]:
+        td = tempfile.TemporaryDirectory(prefix="evpn-ctrl-")
+        sb = stage_sandbox(Path(td.name))
+        auth_toml = sb["tmp"] / "config.toml"
+        auth_toml.write_text(
+            '[[roles]]\n'
+            'name = "admin"\n'
+            'routes = ["*"]\n'
+            'auth = "basic"\n'
+            f'username = "{AUTH_USER}"\n'
+            f'password = "{AUTH_PASS}"\n\n'
+            '[[roles]]\n'
+            'name = "readonly"\n'
+            'routes = ["GET /v1/status", "GET /v1/health"]\n'
+            'auth = "apikey"\n'
+            f'apikey = "{AUTH_API_KEY}"\n',
+            encoding="utf-8",
+        )
+        self._write_helpers(sb)
+        return td, sb, auth_toml
+
+    def _write_helpers(self, sb: dict[str, Path]) -> None:
+        _write_exec(
+            sb["expressvpn"] / "dnsleaktest.sh",
+            """#!/usr/bin/env bash
+case "${FAKE_DNSLEAK_MODE:-ok}" in
+  invalid) echo "NOT-JSON-FROM-UPSTREAM"; exit 0 ;;
+  fail) echo "dnsleak error" >&2; exit 1 ;;
+  *) printf '[{"type":"ip","ip":"198.51.100.42"},{"type":"dns","ip":"10.255.0.1"},{"type":"conclusion","ip":"DNS may not be leaking."}]\\n' ;;
+esac
+""",
+        )
+        _write_exec(
+            sb["bin"] / "cloudflare-speed-cli",
+            """#!/usr/bin/env bash
+case "${FAKE_SPEED_MODE:-ok}" in
+  fail) echo "network error" >&2; exit 1 ;;
+  invalid) echo "NOT-JSON-FROM-SPEEDTEST" ;;
+  *) printf '{"download_mbps":250.5,"upload_mbps":45.2,"latency_ms":12.3}\\nSaved: /tmp/speed.json\\n' ;;
+esac
+""",
+        )
+        _write_exec(
+            sb["bin"] / "curl",
+            """#!/usr/bin/env bash
+printf '%s\\n' "$*" >> "${FAKE_CURL_LOG:-/dev/null}"
+url="${@: -1}"
+case "$url" in
+  https://ipinfo.io/ip) printf '198.51.100.42\\n' ;;
+  https://ipinfo.io) printf '{"ip":"198.51.100.42","country":"DE","city":"Berlin","org":"AS64512 Example VPN"}\\n' ;;
+  https://hc-ping.com/*) printf 'OK\\n' ;;
+  *) printf '{}\\n' ;;
+esac
+""",
+        )
+
+    def _env(self, sb: dict[str, Path], auth_toml: Path, **extra: str) -> dict[str, str]:
+        return base_env(
+            sb,
+            AUTH_CONFIG=str(auth_toml),
+            DESIRED_STATE_FILE=str(sb["desired_state"]),
+            FAKE_CURL_LOG=str(sb["logs"] / "curl.log"),
+            FAKE_CTL_STATE_FILE=str(sb["tmp"] / "ctl_state"),
+            **extra,
+        )
+
+    def _run(
+        self,
+        sb: dict[str, Path],
+        auth_toml: Path,
+        request: bytes,
+        **extra: str,
+    ) -> tuple[int, dict[str, str], Any, subprocess.CompletedProcess[bytes]]:
+        env = self._env(sb, auth_toml, **extra)
+        proc = subprocess.run(
+            ["bash", str(sb["expressvpn"] / "control-server.sh"), "--handle"],
+            input=request,
+            env=env,
+            capture_output=True,
+            timeout=15,
+        )
+        status, headers, data = parse_response(proc.stdout)
+        return status, headers, data, proc
+
+    def test_malformed_requests_return_json_400_without_crashing(self) -> None:
+        td, sb, auth_toml = self._stage()
+        try:
+            auth = auth_headers()
+            cases: list[tuple[str, bytes]] = [
+                ("empty request", b""),
+                ("missing HTTP version", b"GET /v1/health\r\n\r\n"),
+                ("invalid method charset", build_request("G@T", "/v1/health", headers=auth)),
+                ("unsupported HTTP version", build_request("GET", "/v1/health", headers=auth, version="HTTP/2.0")),
+                ("invalid request target", build_request("GET", "v1/health", headers=auth)),
+                (
+                    "malformed Content-Length abc",
+                    build_request("POST", "/v1/connect", headers=[*auth, ("Content-Length", "abc")]),
+                ),
+                (
+                    "negative Content-Length",
+                    build_request("POST", "/v1/connect", headers=[*auth, ("Content-Length", "-1")]),
+                ),
+                (
+                    "signed Content-Length",
+                    build_request("POST", "/v1/connect", headers=[*auth, ("Content-Length", "+2")], body=b"{}"),
+                ),
+                (
+                    "duplicate Content-Length",
+                    build_request(
+                        "POST",
+                        "/v1/connect",
+                        headers=[*auth, ("Content-Length", "2"), ("Content-Length", "2")],
+                        body=b"{}",
+                    ),
+                ),
+                (
+                    "Transfer-Encoding unsupported",
+                    build_request(
+                        "POST",
+                        "/v1/connect",
+                        headers=[*auth, ("Transfer-Encoding", "chunked")],
+                    ),
+                ),
+                (
+                    "malformed header no colon",
+                    build_request("GET", "/v1/health", headers=[*auth, ("BrokenHeader", "x")]).replace(
+                        b"BrokenHeader: x", b"BrokenHeader"
+                    ),
+                ),
+                (
+                    "obsolete header folding",
+                    build_request("GET", "/v1/health", headers=auth).replace(
+                        b"\r\n\r\n", b"\r\n folded: value\r\n\r\n", 1
+                    ),
+                ),
+                (
+                    "incomplete body",
+                    build_request(
+                        "POST",
+                        "/v1/connect",
+                        headers=[*auth, ("Content-Length", "10")],
+                        body=b"{}",
+                    ),
+                ),
+                (
+                    "body contains NUL",
+                    build_request(
+                        "POST",
+                        "/v1/connect",
+                        headers=[*auth, ("Content-Length", "3")],
+                        body=b"{\x00}",
+                    ),
+                ),
+            ]
+            for name, request in cases:
+                with self.subTest(name=name):
+                    status, headers, data, proc = self._run(sb, auth_toml, request)
+                    self.assertEqual(status, 400, msg=f"{name}: {data!r} stderr={proc.stderr!r}")
+                    self.assertIn("error", data)
+                    self.assertTrue(data["error"])
+                    self.assertEqual(proc.returncode, 0)
+        finally:
+            td.cleanup()
+
+    def test_request_size_limits_return_413_json(self) -> None:
+        td, sb, auth_toml = self._stage()
+        try:
+            auth = auth_headers()
+            oversized_line = build_request("GET", "/v1/health?" + "a" * 9000, headers=auth)
+            oversized_header = build_request("GET", "/v1/health", headers=[*auth, ("X-Long", "a" * 40000)])
+            too_many_headers = build_request(
+                "GET",
+                "/v1/health",
+                headers=[*auth, *[(f"X-H-{i}", "v") for i in range(120)]],
+            )
+            oversized_body = build_request(
+                "POST",
+                "/v1/connect",
+                headers=[*auth, ("Content-Length", "65537")],
+            )
+            for name, request in (
+                ("request line", oversized_line),
+                ("header line", oversized_header),
+                ("header count", too_many_headers),
+                ("declared body", oversized_body),
+            ):
+                with self.subTest(name=name):
+                    status, headers, data, proc = self._run(sb, auth_toml, request)
+                    self.assertEqual(status, 413, msg=f"{name}: {data!r} stderr={proc.stderr!r}")
+                    self.assertTrue(data.get("error"))
+                    self.assertEqual(proc.returncode, 0)
+
+            status, _, data, _ = self._run(
+                sb,
+                auth_toml,
+                build_request("GET", "/v1/health?ok", headers=auth),
+                CONTROL_MAX_REQUEST_LINE_BYTES="8",
+            )
+            self.assertEqual(status, 413)
+            self.assertTrue(data.get("error"))
+
+            status, _, data, _ = self._run(
+                sb,
+                auth_toml,
+                build_request(
+                    "POST",
+                    "/v1/connect",
+                    headers=[*auth, ("Content-Length", "9")],
+                    body=b'{"a":"b"}',
+                ),
+                CONTROL_MAX_BODY_BYTES="8",
+            )
+            self.assertEqual(status, 413)
+            self.assertTrue(data.get("error"))
+
+            # An exactly-at-limit JSON body is accepted.
+            status, _, data, _ = self._run(
+                sb,
+                auth_toml,
+                build_request(
+                    "POST",
+                    "/v1/connect",
+                    headers=[*auth, ("Content-Length", "8")],
+                    body=b'{"a": 1}',
+                ),
+                CONTROL_MAX_BODY_BYTES="8",
+            )
+            self.assertEqual(status, 200, msg=data)
+            self.assertTrue(data.get("success"))
+        finally:
+            td.cleanup()
+
+    def test_header_case_insensitivity_auth_and_no_secret_logging(self) -> None:
+        td, sb, auth_toml = self._stage()
+        try:
+            request = build_request(
+                "GET",
+                "/v1/health",
+                headers=[("aUtHoRiZaTiOn", BASIC_HEADER)],
+            )
+            status, headers, data, proc = self._run(sb, auth_toml, request)
+            self.assertEqual(status, 200, msg=data)
+            self.assertNotIn(AUTH_PASS, proc.stderr.decode(errors="replace"))
+            self.assertNotIn(BASIC_HEADER, proc.stderr.decode(errors="replace"))
+
+            request = build_request(
+                "GET",
+                "/v1/status",
+                headers=[("x-ApI-kEy", AUTH_API_KEY)],
+            )
+            status, _, data, proc = self._run(sb, auth_toml, request)
+            self.assertEqual(status, 200, msg=data)
+            self.assertEqual(data.get("connected"), True)
+            self.assertNotIn(AUTH_API_KEY, proc.stderr.decode(errors="replace"))
+
+            status, _, data, _ = self._run(sb, auth_toml, build_request("GET", "/v1/health"))
+            self.assertEqual(status, 401)
+            self.assertIn("error", data)
+
+            status, _, data, _ = self._run(
+                sb,
+                auth_toml,
+                build_request("GET", "/v1/status", headers=[("X-API-Key", "wrong-key")]),
+            )
+            self.assertEqual(status, 401)
+            self.assertIn("error", data)
+
+            readonly_toml = sb["tmp"] / "readonly.toml"
+            readonly_toml.write_text(
+                '[[roles]]\nname = "readonly"\nroutes = ["GET /v1/status"]\n'
+                'auth = "apikey"\n'
+                f'apikey = "{AUTH_API_KEY}"\n',
+                encoding="utf-8",
+            )
+            status, _, data, _ = self._run(
+                sb,
+                readonly_toml,
+                build_request("POST", "/v1/disconnect", headers=auth_headers(api_key=True)),
+            )
+            self.assertEqual(status, 403)
+            self.assertIn("error", data)
+        finally:
+            td.cleanup()
+
+    def test_documented_endpoints_and_method_errors(self) -> None:
+        td, sb, auth_toml = self._stage()
+        try:
+            auth = auth_headers()
+            checks: list[tuple[str, str, bytes | None, Any]] = [
+                ("GET", "/v1/health", None, lambda d: d["status"] == "ok" and "timestamp" in d),
+                (
+                    "GET",
+                    "/v1/status",
+                    None,
+                    lambda d: d["connected"] is True
+                    and d["server"] == "germany-frankfurt-1"
+                    and d["ip"] == "10.8.0.2"
+                    and d["status"] == "Connected to smart",
+                ),
+                ("GET", "/v1/vpn/status", None, lambda d: d["status"] == "running"),
+                (
+                    "GET",
+                    "/v1/vpn/settings",
+                    None,
+                    lambda d: d["protocol"] == "lightwayudp"
+                    and d["region"] == "germany-frankfurt-1"
+                    and d["allow_lan"] == "true",
+                ),
+                ("GET", "/v1/servers", None, lambda d: isinstance(d, list) and d[0] == "smart"),
+                ("GET", "/v1/ip", None, lambda d: d["ip"] == "198.51.100.42"),
+                ("GET", "/v1/publicip/ip", None, lambda d: d["public_ip"] == "198.51.100.42"),
+                ("GET", "/v1/dns", None, lambda d: d["dns_servers"] == ["1.1.1.1"]),
+                ("GET", "/v1/dns/status", None, lambda d: d["status"] == "running"),
+                ("GET", "/v1/dnsleak", None, lambda d: d["dns_servers_found"] == ["10.255.0.1"]),
+                ("GET", "/v1/speedtest", None, lambda d: d["download_mbps"] == 250.5),
+            ]
+            for method, path, body, predicate in checks:
+                with self.subTest(path=path):
+                    req_body = body or b""
+                    headers = list(auth)
+                    if req_body:
+                        headers.append(("Content-Length", str(len(req_body))))
+                    request = build_request(method, path, headers=headers, body=req_body)
+                    status, _, data, proc = self._run(sb, auth_toml, request)
+                    self.assertEqual(status, 200, msg=f"{path}: {data!r} stderr={proc.stderr!r}")
+                    self.assertTrue(predicate(data), msg=f"{path}: unexpected {data!r}")
+
+            for method, path in (("POST", "/v1/health"), ("GET", "/v1/connect"), ("DELETE", "/v1/status")):
+                with self.subTest(method=method, path=path):
+                    status, _, data, _ = self._run(
+                        sb,
+                        auth_toml,
+                        build_request(method, path, headers=auth),
+                    )
+                    self.assertEqual(status, 405, msg=data)
+                    self.assertIn("error", data)
+
+            status, _, data, _ = self._run(
+                sb,
+                auth_toml,
+                build_request("GET", "/v1/nonexistent", headers=auth),
+            )
+            self.assertEqual(status, 404)
+            self.assertEqual(data.get("error"), "Endpoint not found")
+        finally:
+            td.cleanup()
+
+    def test_invalid_json_settings_and_connect_errors(self) -> None:
+        td, sb, auth_toml = self._stage()
+        try:
+            auth = auth_headers()
+            for name, body, expected in (
+                ("empty body", b"", 400),
+                ("invalid JSON", b"not-json", 400),
+                ("non-object JSON", b"[]", 400),
+                ("wrong field type", b'{"protocol":123}', 400),
+                ("unsupported protocol", b'{"protocol":"bogus"}', 400),
+                ("invalid allow_lan", b'{"allow_lan":"maybe"}', 400),
+                ("no supported settings", b"{}", 400),
+            ):
+                with self.subTest(name=name):
+                    headers = [*auth]
+                    if body:
+                        headers.append(("Content-Length", str(len(body))))
+                    status, _, data, _ = self._run(
+                        sb,
+                        auth_toml,
+                        build_request("POST", "/v1/vpn/settings", headers=headers, body=body),
+                    )
+                    self.assertEqual(status, expected, msg=data)
+                    self.assertTrue(data.get("error") or data.get("errors") or data.get("success") is False)
+                    self.assertFalse(sb["desired_state"].exists())
+
+            for name, body in (
+                ("connect invalid JSON", b"{bad"),
+                ("connect non-object", b'["x"]'),
+                ("connect non-string server", b'{"server":123}'),
+                ("disconnect invalid JSON", b"not-json"),
+            ):
+                with self.subTest(name=name):
+                    path = "/v1/connect" if name.startswith("connect") else "/v1/disconnect"
+                    status, _, data, _ = self._run(
+                        sb,
+                        auth_toml,
+                        build_request(
+                            "POST",
+                            path,
+                            headers=[*auth, ("Content-Length", str(len(body)))],
+                            body=body,
+                        ),
+                    )
+                    self.assertEqual(status, 400, msg=data)
+                    self.assertTrue(data.get("error"))
+
+            fail_file = sb["tmp"] / "connect.fail"
+            fail_file.write_text("fail", encoding="utf-8")
+            body = b'{"server":"usa ny"}'
+            status, _, data, _ = self._run(
+                sb,
+                auth_toml,
+                build_request(
+                    "POST",
+                    "/v1/connect",
+                    headers=[*auth, ("Content-Length", str(len(body)))],
+                    body=body,
+                ),
+                FAKE_CONNECT_FAIL_FILE=str(fail_file),
+            )
+            self.assertEqual(status, 502, msg=data)
+            self.assertIs(data.get("success"), False)
+            self.assertTrue(data.get("message"))
+            self.assertFalse(sb["desired_state"].exists())
+
+            status, _, data, _ = self._run(
+                sb,
+                auth_toml,
+                build_request("POST", "/v1/disconnect", headers=auth),
+                FAKE_CTL_DISCONNECT_FAIL="1",
+            )
+            self.assertEqual(status, 502, msg=data)
+            self.assertIs(data.get("success"), False)
+            self.assertTrue(data.get("message"))
+        finally:
+            td.cleanup()
+
+    def test_helper_failures_return_error_status_json(self) -> None:
+        td, sb, auth_toml = self._stage()
+        try:
+            auth = auth_headers()
+            for mode in ("invalid", "fail"):
+                with self.subTest(helper="dnsleak", mode=mode):
+                    status, _, data, _ = self._run(
+                        sb,
+                        auth_toml,
+                        build_request("GET", "/v1/dnsleak", headers=auth),
+                        FAKE_DNSLEAK_MODE=mode,
+                    )
+                    self.assertEqual(status, 502, msg=data)
+                    self.assertTrue(data.get("error"))
+                    self.assertIn("raw_output", data)
+
+            (sb["expressvpn"] / "dnsleaktest.sh").unlink()
+            status, _, data, _ = self._run(
+                sb,
+                auth_toml,
+                build_request("GET", "/v1/dnsleak", headers=auth),
+            )
+            self.assertEqual(status, 502, msg=data)
+            self.assertTrue(data.get("error"))
+
+            for mode, expected in (("fail", 502), ("invalid", 502)):
+                with self.subTest(helper="speedtest", mode=mode):
+                    status, _, data, _ = self._run(
+                        sb,
+                        auth_toml,
+                        build_request("GET", "/v1/speedtest", headers=auth),
+                        FAKE_SPEED_MODE=mode,
+                    )
+                    self.assertEqual(status, expected, msg=data)
+                    self.assertTrue(data.get("error"))
+
+            (sb["bin"] / "cloudflare-speed-cli").unlink()
+            status, _, data, _ = self._run(
+                sb,
+                auth_toml,
+                build_request("GET", "/v1/speedtest", headers=auth),
+                PATH=path_without(sb, "cloudflare-speed-cli"),
+            )
+            self.assertEqual(status, 500, msg=data)
+            self.assertTrue(data.get("error"))
+        finally:
+            td.cleanup()
+
+    def test_control_actions_coordinate_desired_state(self) -> None:
+        td, sb, auth_toml = self._stage()
+        try:
+            auth = auth_headers()
+            body = b'{"protocol":"wireguard","region":"usa new york","allow_lan":false}'
+            status, _, data, _ = self._run(
+                sb,
+                auth_toml,
+                build_request(
+                    "POST",
+                    "/v1/vpn/settings",
+                    headers=[*auth, ("Content-Length", str(len(body)))],
+                    body=body,
+                ),
+            )
+            self.assertEqual(status, 200, msg=data)
+            self.assertTrue(data.get("success"))
+            self.assertEqual(data.get("region"), "usa-new-york")
+            self.assertIn("protocol", data.get("applied", []))
+            self.assertIn("region", data.get("applied", []))
+            self.assertIn("allow_lan", data.get("applied", []))
+            ctl_log = sb["ctl_log"].read_text(encoding="utf-8")
+            self.assertIn("set protocol wireguard", ctl_log)
+            self.assertIn("set region usa-new-york", ctl_log)
+            self.assertIn("set allowlan false", ctl_log)
+            state = json.loads(sb["desired_state"].read_text(encoding="utf-8"))
+            self.assertEqual(state["target"], "usa-new-york")
+            self.assertEqual(state["protocol"], "wireguard")
+            self.assertNotIn("desired_connected", state)
+
+            body = b'{"server":"japan tokyo"}'
+            status, _, data, _ = self._run(
+                sb,
+                auth_toml,
+                build_request(
+                    "POST",
+                    "/v1/connect",
+                    headers=[*auth, ("Content-Length", str(len(body)))],
+                    body=body,
+                ),
+            )
+            self.assertEqual(status, 200, msg=data)
+            self.assertTrue(data.get("success"))
+            self.assertEqual(data.get("server"), "japan-tokyo")
+            state = json.loads(sb["desired_state"].read_text(encoding="utf-8"))
+            self.assertTrue(state["desired_connected"])
+            self.assertEqual(state["target"], "japan-tokyo")
+            self.assertEqual(state["protocol"], "wireguard")
+
+            status, _, data, _ = self._run(
+                sb,
+                auth_toml,
+                build_request("POST", "/v1/disconnect", headers=auth),
+            )
+            self.assertEqual(status, 200, msg=data)
+            self.assertTrue(data.get("success"))
+            state = json.loads(sb["desired_state"].read_text(encoding="utf-8"))
+            self.assertFalse(state["desired_connected"])
+            self.assertEqual(state["target"], "japan-tokyo")
+            self.assertEqual(state["protocol"], "wireguard")
+        finally:
+            td.cleanup()
+
+    def test_concurrent_requests_and_desired_state_updates_are_safe(self) -> None:
+        td, sb, auth_toml = self._stage()
+        try:
+            env = self._env(sb, auth_toml)
+            auth = auth_headers()
+
+            def call(request: bytes) -> tuple[int, Any]:
+                proc = subprocess.run(
+                    ["bash", str(sb["expressvpn"] / "control-server.sh"), "--handle"],
+                    input=request,
+                    env=env,
+                    capture_output=True,
+                    timeout=15,
+                )
+                status, _, data = parse_response(proc.stdout)
+                return status, data
+
+            requests: list[bytes] = []
+            for _ in range(10):
+                requests.append(build_request("GET", "/v1/health", headers=auth))
+                protocol_body = b'{"protocol":"wireguard"}'
+                requests.append(
+                    build_request(
+                        "POST",
+                        "/v1/vpn/settings",
+                        headers=[*auth, ("Content-Length", str(len(protocol_body)))],
+                        body=protocol_body,
+                    )
+                )
+                region_body = b'{"region":"usa new york"}'
+                requests.append(
+                    build_request(
+                        "POST",
+                        "/v1/vpn/settings",
+                        headers=[*auth, ("Content-Length", str(len(region_body)))],
+                        body=region_body,
+                    )
+                )
+            with concurrent.futures.ThreadPoolExecutor(max_workers=10) as pool:
+                results = list(pool.map(call, requests))
+            for status, data in results:
+                self.assertEqual(status, 200, msg=data)
+
+            state = json.loads(sb["desired_state"].read_text(encoding="utf-8"))
+            self.assertEqual(state.get("protocol"), "wireguard")
+            self.assertEqual(state.get("target"), "usa-new-york")
+            # No leftover temporary files from atomic/locked writes.
+            leftovers = [
+                path
+                for path in sb["state_dir"].glob(".desired-state.json.*")
+                if path.name != ".desired-state.json.lock"
+            ]
+            self.assertEqual(leftovers, [])
+        finally:
+            td.cleanup()
+
+
+if __name__ == "__main__":
+    unittest.main()

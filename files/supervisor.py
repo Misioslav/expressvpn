@@ -8,6 +8,7 @@ environment variable names/defaults, optional command override behavior, and the
 
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 import re
@@ -151,23 +152,30 @@ def write_desired_state(
     target: str | None = None,
     protocol: str | None = None,
 ) -> dict[str, Any]:
-    state: dict[str, Any] = {}
-    if path.exists():
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = path.with_name(f".{path.name}.lock")
+    with open(lock_path, "a+", encoding="utf-8") as lock_fh:
+        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
         try:
-            loaded = json.loads(path.read_text(encoding="utf-8"))
-            if isinstance(loaded, dict):
-                state = loaded
-        except Exception:
-            state = {}
-    if desired_connected is not None:
-        state["desired_connected"] = bool(desired_connected)
-    if target is not None:
-        state["target"] = target
-    if protocol is not None:
-        state["protocol"] = protocol
-    state["updated_at"] = round(time.time(), 3)
-    _atomic_write_json(path, state)
-    return state
+            state: dict[str, Any] = {}
+            if path.exists():
+                try:
+                    loaded = json.loads(path.read_text(encoding="utf-8"))
+                    if isinstance(loaded, dict):
+                        state = loaded
+                except Exception:
+                    state = {}
+            if desired_connected is not None:
+                state["desired_connected"] = bool(desired_connected)
+            if target is not None:
+                state["target"] = target
+            if protocol is not None:
+                state["protocol"] = protocol
+            state["updated_at"] = round(time.time(), 3)
+            _atomic_write_json(path, state)
+            return state
+        finally:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
 
 
 def read_desired_state(path: Path) -> dict[str, Any] | None:
