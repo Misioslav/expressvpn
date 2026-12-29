@@ -273,6 +273,40 @@ def _tcp_listening(host: str, port: int, timeout: float = 0.2) -> bool:
         return False
 
 
+def _validate_metrics_path(path: str, www_dir: Path, source: Path) -> Path:
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in path):
+        log(f"METRICS_PATH must not contain control characters (received: {path!r})")
+        raise SystemExit(1)
+    if not path.startswith("/"):
+        log(f"METRICS_PATH must be absolute (received: {path})")
+        raise SystemExit(1)
+    if not path.endswith(".cgi"):
+        log(f"METRICS_PATH must end with .cgi (received: {path})")
+        raise SystemExit(1)
+    if any(ch in path for ch in ("?", "#", "\\")):
+        log(f"METRICS_PATH must not contain '?', '#', or '\\' (received: {path!r})")
+        raise SystemExit(1)
+    if any(part in ("", ".", "..") for part in path.split("/")[1:]):
+        log(f"METRICS_PATH must not contain empty, '.', or '..' path segments (received: {path!r})")
+        raise SystemExit(1)
+
+    www_root = www_dir.resolve()
+    source_resolved = source.resolve()
+    dest = (www_dir / path.lstrip("/")).resolve()
+    try:
+        dest.relative_to(www_root)
+    except ValueError:
+        log(f"METRICS_PATH must stay within {www_dir} (received: {path!r})")
+        raise SystemExit(1)
+    if dest == www_root:
+        log(f"METRICS_PATH must refer to a file within {www_dir} (received: {path!r})")
+        raise SystemExit(1)
+    if dest == source_resolved or (dest.exists() and source.exists() and os.path.samefile(source, dest)):
+        log(f"METRICS_PATH must not overwrite {source} (received: {path!r})")
+        raise SystemExit(1)
+    return dest
+
+
 @dataclass
 class ManagedService:
     name: str
@@ -1025,17 +1059,11 @@ class ExpressVPNRuntime:
             return
         port = os.environ.get("METRICS_PORT", "9797")
         path = os.environ.get("METRICS_PATH", "/metrics.cgi")
-        if not path.startswith("/"):
-            log(f"METRICS_PATH must be absolute (received: {path})")
-            raise SystemExit(1)
-        if not path.endswith(".cgi"):
-            log(f"METRICS_PATH must end with .cgi (received: {path})")
-            raise SystemExit(1)
-
         www_dir = Path(f"{EXPRESSVPN_DIR}/www")
-        dest = Path(f"{EXPRESSVPN_DIR}/www{path}")
+        source = Path(f"{EXPRESSVPN_DIR}/metrics.cgi")
+        dest = _validate_metrics_path(path, www_dir, source)
         dest.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(f"{EXPRESSVPN_DIR}/metrics.cgi", dest)
+        shutil.copy2(source, dest)
         os.chmod(dest, 0o755)
         (www_dir / "httpd.conf").write_text("*.cgi:/bin/bash\n", encoding="utf-8")
 

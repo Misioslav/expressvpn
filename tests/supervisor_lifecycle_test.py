@@ -8,6 +8,8 @@ external network.
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import os
 import re
@@ -962,6 +964,121 @@ class SupervisorLifecycleTests(unittest.TestCase):
             self.assertNotIn("set networklock true", sb["ctl_log"].read_text(encoding="utf-8"))
             self.assertFalse(sb["failure_flag"].exists())
             self.assertFalse(sb["pid_file"].exists())
+
+    def test_validate_metrics_path_rejects_traversal_collision_delimiters_and_links(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="evpn-mpath-") as td:
+            root = Path(td)
+            expr_dir = root / "expressvpn"
+            www_dir = expr_dir / "www"
+            outside_dir = root / "outside"
+            expr_dir.mkdir(parents=True)
+            www_dir.mkdir(parents=True)
+            outside_dir.mkdir(parents=True)
+            source = expr_dir / "metrics.cgi"
+            source.write_text("#!/usr/bin/env bash\necho ok\n", encoding="utf-8")
+
+            for valid in ("/metrics.cgi", "/foo/bar.cgi", "/..metrics.cgi"):
+                with self.subTest(valid=valid):
+                    dest = supervisor._validate_metrics_path(valid, www_dir, source)
+                    self.assertEqual(dest, (www_dir / valid.lstrip("/")).resolve())
+
+            for invalid in (
+                "",
+                "metrics.cgi",
+                "/metrics",
+                "/../escaped.cgi",
+                "/../metrics.cgi",
+                "/foo/../bar.cgi",
+                "/./metrics.cgi",
+                "//metrics.cgi",
+                "/?a.cgi",
+                "/a.cgi?x=1",
+                "/#a.cgi",
+                r"/a\b.cgi",
+                "/a\nb.cgi",
+                "/a\rb.cgi",
+                "/a\tb.cgi",
+                "/a\x00b.cgi",
+                "/a\x7fb.cgi",
+            ):
+                with self.subTest(invalid=invalid):
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        with self.assertRaises(SystemExit) as ctx:
+                            supervisor._validate_metrics_path(invalid, www_dir, source)
+                    self.assertEqual(ctx.exception.code, 1)
+
+            # Symlink directory escaping www_dir
+            (www_dir / "escape_dir").symlink_to(outside_dir)
+            with contextlib.redirect_stdout(io.StringIO()):
+                with self.assertRaises(SystemExit) as ctx:
+                    supervisor._validate_metrics_path("/escape_dir/bar.cgi", www_dir, source)
+            self.assertEqual(ctx.exception.code, 1)
+
+            # Dangling symlink escaping www_dir
+            (www_dir / "dangling.cgi").symlink_to(outside_dir / "dangling.cgi")
+            with contextlib.redirect_stdout(io.StringIO()):
+                with self.assertRaises(SystemExit) as ctx:
+                    supervisor._validate_metrics_path("/dangling.cgi", www_dir, source)
+            self.assertEqual(ctx.exception.code, 1)
+
+            # Symlink colliding with source metrics.cgi
+            (www_dir / "src_link.cgi").symlink_to(source)
+            with contextlib.redirect_stdout(io.StringIO()):
+                with self.assertRaises(SystemExit) as ctx:
+                    supervisor._validate_metrics_path("/src_link.cgi", www_dir, source)
+            self.assertEqual(ctx.exception.code, 1)
+
+            # Hardlink colliding with source metrics.cgi
+            os.link(source, www_dir / "src_hard.cgi")
+            with contextlib.redirect_stdout(io.StringIO()):
+                with self.assertRaises(SystemExit) as ctx:
+                    supervisor._validate_metrics_path("/src_hard.cgi", www_dir, source)
+            self.assertEqual(ctx.exception.code, 1)
+
+    def test_start_metrics_exporter_rejects_unsafe_paths_and_accepts_nested_path(self) -> None:
+        for invalid in ("/../escaped.cgi", "/../metrics.cgi", "/?a.cgi", "/bad\npath.cgi"):
+            with self.subTest(invalid=invalid):
+                with tempfile.TemporaryDirectory(prefix="evpn-life-") as td:
+                    sb = stage_sandbox(Path(td))
+                    source = sb["expressvpn"] / "metrics.cgi"
+                    original = source.read_text(encoding="utf-8")
+                    res = subprocess.run(
+                        ["bash", str(sb["expressvpn"] / "start.sh"), "true"],
+                        env=base_env(
+                            sb,
+                            METRICS_PROMETHEUS="on",
+                            METRICS_PORT="19796",
+                            METRICS_PATH=invalid,
+                        ),
+                        capture_output=True,
+                        text=True,
+                        timeout=10,
+                    )
+                    self.assertEqual(res.returncode, 1, msg=res.stdout + res.stderr)
+                    self.assertNotIn("SameFileError", res.stdout + res.stderr)
+                    self.assertNotIn("Traceback", res.stdout + res.stderr)
+                    self.assertFalse((sb["expressvpn"] / "escaped.cgi").exists())
+                    self.assertFalse((sb["expressvpn"] / "www").exists())
+                    self.assertEqual(source.read_text(encoding="utf-8"), original)
+
+        with tempfile.TemporaryDirectory(prefix="evpn-life-") as td:
+            sb = stage_sandbox(Path(td))
+            res = subprocess.run(
+                ["bash", str(sb["expressvpn"] / "start.sh"), "true"],
+                env=base_env(
+                    sb,
+                    METRICS_PROMETHEUS="on",
+                    METRICS_PORT="19795",
+                    METRICS_PATH="/foo/bar.cgi",
+                ),
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(res.returncode, 0, msg=res.stdout + res.stderr)
+            nested_cgi = sb["expressvpn"] / "www" / "foo" / "bar.cgi"
+            self.assertTrue(nested_cgi.is_file())
+            self.assertTrue(os.access(nested_cgi, os.X_OK))
 
 
 if __name__ == "__main__":

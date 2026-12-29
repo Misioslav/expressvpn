@@ -470,10 +470,37 @@ class MetricsServerTests(MetricsTestBase):
         self.assertIn("HTTP/1.1 404 Not Found", self.server_request(get_nope, expected_path="/custom.cgi"))
         self.assertIn("HTTP/1.1 405 Method Not Allowed", self.server_request(post_alias, expected_path="/custom.cgi"))
 
-        for invalid_path in ("/metrics", "metrics.cgi", "/custom.txt"):
-            response = self.server_request(get_alias, expected_path=invalid_path)
-            self.assertIn("HTTP/1.1 500 Internal Server Error", response)
-            self.assertIn("invalid metrics path configuration", response)
+        for invalid_path in (
+            "/metrics",
+            "metrics.cgi",
+            "/custom.txt",
+            "/../escaped.cgi",
+            "/../metrics.cgi",
+            "/foo/../bar.cgi",
+            "/./metrics.cgi",
+            "//metrics.cgi",
+            "/?a.cgi",
+            "/a.cgi?x=1",
+            "/#a.cgi",
+            r"/a\b.cgi",
+            "/a\nb.cgi",
+            "/a\rb.cgi",
+            "/a\tb.cgi",
+            "/a\x7fb.cgi",
+        ):
+            with self.subTest(invalid_path=invalid_path):
+                response = self.server_request(get_alias, expected_path=invalid_path)
+                self.assertIn("HTTP/1.1 500 Internal Server Error", response)
+                self.assertIn("invalid metrics path configuration", response)
+
+        for valid_path in ("/foo/bar.cgi", "/..metrics.cgi"):
+            with self.subTest(valid_path=valid_path):
+                response = self.server_request(
+                    f"GET {valid_path} HTTP/1.1\r\nHost: localhost\r\n\r\n",
+                    expected_path=valid_path,
+                )
+                self.assertIn("HTTP/1.1 200 OK", response)
+                self.assertIn("expressvpn_connection_status 1", response)
 
     def test_fallback_server_returns_500_when_generator_fails(self):
         self.make_interface("tun0", operstate="up")

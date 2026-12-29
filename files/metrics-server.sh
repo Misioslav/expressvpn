@@ -28,13 +28,25 @@ send_response() {
 
 valid_expected_path() {
     local path="$1"
-    [[ "$path" == /* && "$path" == *.cgi ]]
+    local LC_ALL=C
+    local segment
+    local -a parts
+
+    [[ "$path" == /* && "$path" == *.cgi ]] || return 1
+    [[ "$path" != *[[:cntrl:]]* ]] || return 1
+    [[ "$path" != *\?* && "$path" != *\#* && "$path" != *\\* ]] || return 1
+
+    IFS='/' read -r -a parts <<< "${path#/}"
+    for segment in "${parts[@]}"; do
+        [[ -n "$segment" && "$segment" != "." && "$segment" != ".." ]] || return 1
+    done
+    return 0
 }
 
 main() {
     local request_line method path version header req_path
 
-    # Match start.sh METRICS_PATH validation: absolute path ending in .cgi.
+    # Match supervisor.py METRICS_PATH validation: safe absolute path ending in .cgi.
     if ! valid_expected_path "${EXPECTED_PATH}"; then
         send_response "500 Internal Server Error" "text/plain" "invalid metrics path configuration"
         exit 0
