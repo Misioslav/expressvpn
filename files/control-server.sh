@@ -738,7 +738,7 @@ get_vpn_settings() {
 
 update_vpn_settings() {
     local body="$1"
-    local protocol region allow_lan
+    local protocol="" region="" allow_lan=""
     local errors=()
     local applied=()
     local desired_region=""
@@ -766,6 +766,24 @@ update_vpn_settings() {
         return 0
     fi
 
+    if printf '%s' "$body" | jq -e 'has("protocol") and (.protocol | type) == "string" and (.protocol | explode | any(. < 32 or . == 127))' >/dev/null 2>&1; then
+        UPDATE_STATUS_CODE="400 Bad Request"
+        UPDATE_BODY=$(jq -n --arg error "Invalid protocol value" '{success: false, error: $error}')
+        return 0
+    fi
+
+    if printf '%s' "$body" | jq -e 'has("region") and (.region | type) == "string" and (.region | explode | any(. < 32 or . == 127))' >/dev/null 2>&1; then
+        UPDATE_STATUS_CODE="400 Bad Request"
+        UPDATE_BODY=$(jq -n --arg error "Invalid region value" '{success: false, error: $error}')
+        return 0
+    fi
+
+    if printf '%s' "$body" | jq -e 'has("allow_lan") and (((.allow_lan | type) == "boolean" or ((.allow_lan | type) == "string" and ((.allow_lan | ascii_downcase) == "true" or (.allow_lan | ascii_downcase) == "false"))) | not)' >/dev/null 2>&1; then
+        UPDATE_STATUS_CODE="400 Bad Request"
+        UPDATE_BODY=$(jq -n --arg error "allow_lan must be true or false" '{success: false, error: $error}')
+        return 0
+    fi
+
     protocol=$(printf '%s' "$body" | jq -r 'if has("protocol") then (.protocol // "" | tostring) else empty end' 2>/dev/null || printf '')
     region=$(printf '%s' "$body" | jq -r 'if has("region") then (.region // "" | tostring) else empty end' 2>/dev/null || printf '')
     allow_lan=$(printf '%s' "$body" | jq -r 'if has("allow_lan") then (.allow_lan | tostring) else empty end' 2>/dev/null || printf '')
@@ -786,6 +804,18 @@ update_vpn_settings() {
                 return 0
                 ;;
         esac
+    fi
+
+    if [[ -n "$allow_lan" ]]; then
+        allow_lan="${allow_lan,,}"
+        if [[ "$allow_lan" != "true" && "$allow_lan" != "false" ]]; then
+            UPDATE_STATUS_CODE="400 Bad Request"
+            UPDATE_BODY=$(jq -n --arg error "allow_lan must be true or false" '{success: false, error: $error}')
+            return 0
+        fi
+    fi
+
+    if [[ -n "$protocol" ]]; then
         if expressvpnctl set protocol "$protocol" >/dev/null 2>&1; then
             applied+=("protocol")
             desired_protocol="$protocol"
@@ -806,12 +836,6 @@ update_vpn_settings() {
     fi
 
     if [[ -n "$allow_lan" ]]; then
-        allow_lan="${allow_lan,,}"
-        if [[ "$allow_lan" != "true" && "$allow_lan" != "false" ]]; then
-            UPDATE_STATUS_CODE="400 Bad Request"
-            UPDATE_BODY=$(jq -n --arg error "allow_lan must be true or false" '{success: false, error: $error}')
-            return 0
-        fi
         if expressvpnctl set allowlan "$allow_lan" >/dev/null 2>&1; then
             applied+=("allow_lan")
         else

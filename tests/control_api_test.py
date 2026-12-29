@@ -1007,6 +1007,118 @@ exec "{wrapped_ctl}" "$@"
         finally:
             td.cleanup()
 
+    def test_settings_prevalidates_all_fields_before_applying(self) -> None:
+        td, sb, auth_toml = self._stage()
+        try:
+            auth = auth_headers()
+            initial_state = json.dumps(
+                {
+                    "desired_connected": True,
+                    "protocol": "lightwayudp",
+                    "target": "germany-frankfurt-1",
+                    "updated_at": 100.0,
+                },
+                sort_keys=True,
+            ) + "\n"
+            sb["desired_state"].write_text(initial_state, encoding="utf-8")
+
+            invalid_cases = (
+                (
+                    "invalid allow_lan string with protocol and region",
+                    b'{"protocol":"wireguard","region":"usa new york","allow_lan":"maybe"}',
+                    "allow_lan must be true or false",
+                ),
+                (
+                    "invalid allow_lan empty string with protocol and region",
+                    b'{"protocol":"wireguard","region":"usa new york","allow_lan":""}',
+                    "allow_lan must be true or false",
+                ),
+                (
+                    "invalid allow_lan null with protocol and region",
+                    b'{"protocol":"wireguard","region":"usa new york","allow_lan":null}',
+                    "allow_lan must be true or false",
+                ),
+                (
+                    "invalid allow_lan integer with protocol and region",
+                    b'{"protocol":"wireguard","region":"usa new york","allow_lan":1}',
+                    "allow_lan must be true or false",
+                ),
+                (
+                    "invalid allow_lan trailing newline",
+                    b'{"protocol":"wireguard","region":"usa new york","allow_lan":"true\\n"}',
+                    "allow_lan must be true or false",
+                ),
+                (
+                    "invalid protocol with region and allow_lan",
+                    b'{"protocol":"bogus","region":"usa new york","allow_lan":true}',
+                    "Unsupported protocol: bogus",
+                ),
+                (
+                    "invalid protocol trailing newline",
+                    b'{"protocol":"wireguard\\n","region":"usa new york","allow_lan":true}',
+                    "Invalid protocol value",
+                ),
+                (
+                    "invalid region newline with protocol and allow_lan",
+                    b'{"protocol":"wireguard","region":"usa\\nnew york","allow_lan":true}',
+                    "Invalid region value",
+                ),
+            )
+            for name, body, expected_error in invalid_cases:
+                with self.subTest(name=name):
+                    sb["ctl_log"].write_text("", encoding="utf-8")
+                    status, _, data, _ = self._run(
+                        sb,
+                        auth_toml,
+                        build_request(
+                            "POST",
+                            "/v1/vpn/settings",
+                            headers=[*auth, ("Content-Length", str(len(body)))],
+                            body=body,
+                        ),
+                    )
+                    self.assertEqual(status, 400, msg=f"{name}: {data!r}")
+                    self.assertIs(data.get("success"), False)
+                    self.assertEqual(data.get("error"), expected_error)
+                    ctl_lines = [
+                        line for line in sb["ctl_log"].read_text(encoding="utf-8").splitlines() if line.strip()
+                    ]
+                    set_calls = [line for line in ctl_lines if line.startswith("set ")]
+                    self.assertEqual(set_calls, [], msg=f"{name}: unexpected ctl set calls: {ctl_lines!r}")
+                    self.assertEqual(
+                        sb["desired_state"].read_text(encoding="utf-8"),
+                        initial_state,
+                        msg=f"{name}: desired-state.json was modified",
+                    )
+
+            # Valid multi-field request (including case-insensitive string allow_lan) still succeeds.
+            sb["ctl_log"].write_text("", encoding="utf-8")
+            valid_body = b'{"protocol":"OpenVPNUDP","region":"japan tokyo","allow_lan":"TRUE"}'
+            status, _, data, _ = self._run(
+                sb,
+                auth_toml,
+                build_request(
+                    "POST",
+                    "/v1/vpn/settings",
+                    headers=[*auth, ("Content-Length", str(len(valid_body)))],
+                    body=valid_body,
+                ),
+            )
+            self.assertEqual(status, 200, msg=data)
+            self.assertIs(data.get("success"), True)
+            self.assertEqual(data.get("applied"), ["protocol", "region", "allow_lan"])
+            self.assertEqual(data.get("region"), "japan-tokyo")
+            ctl_log = sb["ctl_log"].read_text(encoding="utf-8")
+            self.assertIn("set protocol openvpnudp", ctl_log)
+            self.assertIn("set region japan-tokyo", ctl_log)
+            self.assertIn("set allowlan true", ctl_log)
+            state = json.loads(sb["desired_state"].read_text(encoding="utf-8"))
+            self.assertTrue(state["desired_connected"])
+            self.assertEqual(state["protocol"], "openvpnudp")
+            self.assertEqual(state["target"], "japan-tokyo")
+        finally:
+            td.cleanup()
+
     def test_concurrent_requests_and_desired_state_updates_are_safe(self) -> None:
         td, sb, auth_toml = self._stage()
         try:
