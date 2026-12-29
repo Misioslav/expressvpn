@@ -86,6 +86,7 @@ export PATH="$tmp/bin:$PATH"
 export FAKE_CURL_LOG="$tmp/logs/curl.log"
 export FAKE_GETENT_LOG="$tmp/logs/getent.log"
 export FAKE_CTL_LOG="$tmp/logs/ctl.log"
+DESIRED_STATE_FILE="$tmp/flag/desired-state.json"
 
 pass_count=0
 fail_count=0
@@ -94,7 +95,7 @@ reset_state() {
   : >"$FAKE_CURL_LOG"
   : >"$FAKE_GETENT_LOG"
   : >"$FAKE_CTL_LOG"
-  rm -f "$tmp/flag/reconnect-failure.flag"
+  rm -f "$tmp/flag/reconnect-failure.flag" "$DESIRED_STATE_FILE"
 }
 
 pass_case() {
@@ -205,7 +206,8 @@ if [[ "$rc" -eq 1 ]] \
   && grep -Fxq 'ahostsv4 missing.example.invalid' "$FAKE_GETENT_LOG" \
   && grep -Fxq 'hosts missing.example.invalid' "$FAKE_GETENT_LOG" \
   && grep -Fq '[https://hc-ping.com/hc-unres/fail]' "$FAKE_CURL_LOG" \
-  && ! grep -Fq '[https://ipinfo.io]' "$FAKE_CURL_LOG"; then
+  && ! grep -Fq '[https://ipinfo.io]' "$FAKE_CURL_LOG" \
+  && [[ ! -s "$FAKE_CTL_LOG" ]]; then
   pass_case "unresolved DDNS falls back to getent hosts, notifies /fail, and exits 1"
 else
   fail_case "unresolved DDNS notifies /fail" "rc=$rc"
@@ -219,7 +221,8 @@ if [[ "$rc" -eq 0 ]] \
   && grep -Fxq 'hosts v6.example.invalid' "$FAKE_GETENT_LOG" \
   && grep -Fq '[https://ipinfo.io]' "$FAKE_CURL_LOG" \
   && grep -Fq '[https://hc-ping.com/hc-v6]' "$FAKE_CURL_LOG" \
-  && ! grep -Fq '/fail' "$FAKE_CURL_LOG"; then
+  && ! grep -Fq '/fail' "$FAKE_CURL_LOG" \
+  && [[ ! -s "$FAKE_CTL_LOG" ]]; then
   pass_case "DDNS IPv6 fallback resolves and notifies healthy ping when VPN IP differs"
 else
   fail_case "DDNS IPv6 fallback" "rc=$rc"
@@ -240,16 +243,17 @@ else
   fail_case "both DDNS and IP set (healthy path)" "rc=$rc"
 fi
 
-# 9b. Both DDNS and IP set: DDNS matching VPN IP triggers /fail and reconnect even when IP differs.
+# 9b. Both DDNS and IP set: DDNS matching VPN IP notifies /fail and exits 1 without mutating VPN or desired state.
 reset_state
 run_hc env -u BEARER DDNS="home.example.invalid" FAKE_GETENT_V4="198.51.100.42" \
   IP="203.0.113.10" FAKE_IPINFO_JSON='{"ip":"198.51.100.42"}' SERVER="de-fra" HEALTHCHECK="hc-both-leak" \
-  bash "$tmp/healthcheck.sh"
+  DESIRED_STATE_FILE="$DESIRED_STATE_FILE" bash "$tmp/healthcheck.sh"
 if [[ "$rc" -eq 1 ]] \
   && grep -Fq '[https://hc-ping.com/hc-both-leak/fail]' "$FAKE_CURL_LOG" \
-  && grep -Fxq 'disconnect' "$FAKE_CTL_LOG" \
-  && grep -Fxq 'connect de-fra' "$FAKE_CTL_LOG"; then
-  pass_case "when both DDNS and IP are set, DDNS match triggers /fail and reconnect"
+  && ! grep -Fq '[https://hc-ping.com/hc-both-leak]' "$FAKE_CURL_LOG" \
+  && [[ ! -s "$FAKE_CTL_LOG" ]] \
+  && [[ ! -e "$DESIRED_STATE_FILE" ]]; then
+  pass_case "when both DDNS and IP are set, DDNS match notifies /fail and exits 1 without VPN or desired-state writes"
 else
   fail_case "both DDNS and IP set (leak path)" "rc=$rc"
 fi
@@ -268,18 +272,23 @@ else
   fail_case "reconnect-failure.flag" "rc=$rc"
 fi
 
-# 11. Public IP leak/match triggers /fail, disconnect, and reconnect to SERVER.
+# 11. Public IP leak/match is report-only: notifies /fail and exits 1 without calling expressvpnctl or modifying desired state.
 reset_state
+expected_state='{"desired_connected":false,"target":"uk-lon","protocol":""}'
+printf '%s\n' "$expected_state" >"$DESIRED_STATE_FILE"
 run_hc env -u DDNS -u BEARER IP="198.51.100.42" FAKE_IPINFO_JSON='{"ip":"198.51.100.42"}' \
-  SERVER="us-ny" HEALTHCHECK="hc-leak" bash "$tmp/healthcheck.sh"
+  SERVER="us-ny" HEALTHCHECK="hc-leak" DESIRED_STATE_FILE="$DESIRED_STATE_FILE" bash "$tmp/healthcheck.sh"
+actual_state=$(cat "$DESIRED_STATE_FILE")
+flag_entries=$(ls -A "$tmp/flag")
 if [[ "$rc" -eq 1 ]] \
   && grep -Fq '[https://hc-ping.com/hc-leak/fail]' "$FAKE_CURL_LOG" \
   && ! grep -Fq '[https://hc-ping.com/hc-leak]' "$FAKE_CURL_LOG" \
-  && grep -Fxq 'disconnect' "$FAKE_CTL_LOG" \
-  && grep -Fxq 'connect us-ny' "$FAKE_CTL_LOG"; then
-  pass_case "IP leak match notifies /fail, disconnects, and reconnects to SERVER"
+  && [[ ! -s "$FAKE_CTL_LOG" ]] \
+  && [[ "$actual_state" == "$expected_state" ]] \
+  && [[ "$flag_entries" == "desired-state.json" ]]; then
+  pass_case "IP leak match notifies /fail and exits 1 without VPN mutation or desired-state writes"
 else
-  fail_case "IP leak match and reconnect" "rc=$rc"
+  fail_case "IP leak match (report-only)" "rc=$rc state=$actual_state entries=$flag_entries"
 fi
 
 # 12a. ipinfo.io curl failure notifies /fail and exits 1 without reconnect.

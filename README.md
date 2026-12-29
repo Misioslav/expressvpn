@@ -44,6 +44,7 @@ This runtime hardens behavior that previously failed open or degraded silently:
 - **Request validation.** Malformed or invalid JSON returns `400` JSON; oversized bodies return `413`; forbidden routes return `403`; unknown paths return `404` and unsupported methods return `405` once the request is permitted by the matched role; helper failures return `500`/`502` JSON instead of an empty `200 OK`.
 - **SOCKS5 validation and secrecy.** Half-configured credentials, `SOCKS_AUTH_ONCE=true` or `SOCKS_WHITELIST` without credentials, and invalid `SOCKS_PORT` values stop startup. With credentials, `microsocks` runs with `-0` argv scrubbing; credentials are not written to logs, metrics or state.
 - **Healthcheck auth header.** An empty or unset `BEARER` omits the Authorization header entirely when calling `ipinfo.io`; healthchecks.io notifications never include it.
+- **Report-only healthcheck.** On a public IP match, the healthcheck notifies `/fail` when `HEALTHCHECK` is set and exits `1` without calling `expressvpnctl` or writing desired state; the supervisor and control API remain the sole owner of VPN connection state.
 - **Metrics lock recovery.** Stale locks are recovered, state is replaced atomically, concurrent scrapes are serialized, and a missing or corrupt state file resets counters and rates to `0`.
 - **Safe build cleanup.** `CLEANUP` only removes the just-loaded image and/or prunes buildx cache when selected; it never performs a system-wide prune or removes volumes.
 
@@ -458,7 +459,7 @@ The Docker `HEALTHCHECK` runs every 2 minutes with a 30-second start period, 10-
 - If `/tmp/expressvpn/reconnect-failure.flag` exists (written after `RECONNECT_FAILURE_THRESHOLD` consecutive reconnect failures), the healthcheck notifies `/fail` when `HEALTHCHECK` is set and exits `1`.
 - Set `DDNS` or `IP` to compare your public address with the ExpressVPN public IP from `https://ipinfo.io`. `DDNS` takes precedence over `IP`. If `DDNS` is set but empty or cannot be resolved, the healthcheck fails.
 - Optional `BEARER` is sent as `Authorization: Bearer` to `ipinfo.io` only. An unset or empty `BEARER` omits the Authorization header entirely, and healthchecks.io notifications never include it.
-- If the resolved `DDNS`/`IP` equals the ExpressVPN public IP, the healthcheck notifies `/fail`, disconnects and reconnects to `${SERVER:-smart}`, and exits `1`.
+- The healthcheck is report-only and never calls `expressvpnctl` or writes `/tmp/expressvpn/desired-state.json`. If the resolved `DDNS`/`IP` equals the ExpressVPN public IP, it notifies `/fail` when `HEALTHCHECK` is set and exits `1`; VPN connection lifecycle remains owned solely by the supervisor and control API.
 - Optional `HEALTHCHECK` is a healthchecks.io ping UUID. Success pings `https://hc-ping.com/<uuid>`; failures ping `/fail`. When unset, no healthchecks.io requests are made.
 - If neither `DDNS` nor `IP` produces an address, the healthcheck exits `0` without external network or `expressvpnctl` calls.
 

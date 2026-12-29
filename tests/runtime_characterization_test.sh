@@ -1307,19 +1307,21 @@ else
   fail_case "healthcheck.sh empty DDNS" "rc=$rc"
 fi
 
-# IP leak match -> /fail, disconnect, reconnect, exit 1.
+# IP leak match -> report-only: /fail, exit 1, no expressvpnctl or desired-state writes.
 reset_logs
+rm -f "$tmp/tmp/expressvpn/desired-state.json"
 set +e
 env -u DDNS IP="198.51.100.42" LOCAL_IPINFO_IP="198.51.100.42" SERVER="smart" HEALTHCHECK="hc-uuid-3" \
+  DESIRED_STATE_FILE="$tmp/tmp/expressvpn/desired-state.json" \
   bash "$tmp/expressvpn/healthcheck.sh" >"$tmp/hc.out" 2>&1
 rc=$?
 set -e
 if [[ "$rc" -eq 1 ]] \
   && grep -Fq "https://hc-ping.com/hc-uuid-3/fail" "$FAKE_CURL_LOG" \
   && grep -Fq '"/hc/hc-uuid-3/fail"' "$tmp/logs/local_http.jsonl" \
-  && grep -Fxq "disconnect" "$FAKE_CTL_LOG" \
-  && grep -Fxq "connect smart" "$FAKE_CTL_LOG"; then
-  pass_case "healthcheck.sh detects IP leak, notifies /fail, and triggers reconnect"
+  && [[ ! -s "$FAKE_CTL_LOG" ]] \
+  && [[ ! -e "$tmp/tmp/expressvpn/desired-state.json" ]]; then
+  pass_case "healthcheck.sh detects IP leak, notifies /fail, and exits 1 without mutating VPN state"
 else
   fail_case "healthcheck.sh IP leak match" "rc=$rc"
 fi
