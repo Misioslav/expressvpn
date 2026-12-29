@@ -881,9 +881,13 @@ update_vpn_settings() {
         return 0
     fi
 
-    protocol=$(printf '%s' "$body" | jq -r 'if has("protocol") then (.protocol // "" | tostring) else empty end' 2>/dev/null || printf '')
-    region=$(printf '%s' "$body" | jq -r 'if has("region") then (.region // "" | tostring) else empty end' 2>/dev/null || printf '')
-    allow_lan=$(printf '%s' "$body" | jq -r 'if has("allow_lan") then (.allow_lan | tostring) else empty end' 2>/dev/null || printf '')
+    if ! protocol=$(printf '%s' "$body" | jq -r 'if has("protocol") then (.protocol // "" | tostring) else empty end' 2>/dev/null) \
+      || ! region=$(printf '%s' "$body" | jq -r 'if has("region") then (.region // "" | tostring) else empty end' 2>/dev/null) \
+      || ! allow_lan=$(printf '%s' "$body" | jq -r 'if has("allow_lan") then (.allow_lan | tostring) else empty end' 2>/dev/null); then
+        UPDATE_STATUS_CODE="500 Internal Server Error"
+        UPDATE_BODY=$(jq -n --arg error "Failed to parse settings payload" '{success: false, error: $error}' 2>/dev/null || printf '{"success":false,"error":"Failed to parse settings payload"}')
+        return 0
+    fi
 
     if [[ -z "$protocol" && -z "$region" && -z "$allow_lan" ]]; then
         UPDATE_STATUS_CODE="400 Bad Request"
@@ -1048,7 +1052,10 @@ handle_http_request() {
             local server="smart"
             if [[ -n "$body" ]]; then
                 local parsed_server
-                parsed_server=$(printf '%s' "$body" | jq -r 'if (.server | type) == "string" then .server else empty end' 2>/dev/null || printf '')
+                if ! parsed_server=$(printf '%s' "$body" | jq -r 'if (.server | type) == "string" then .server else empty end' 2>/dev/null); then
+                    json_error_response "500 Internal Server Error" "Failed to parse connect payload"
+                    return 0
+                fi
                 if [[ -n "$parsed_server" ]]; then
                     server="$parsed_server"
                 fi

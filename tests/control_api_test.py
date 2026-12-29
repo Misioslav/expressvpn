@@ -834,6 +834,16 @@ esac
             self.assertTrue(data.get("message"))
             self.assertFalse(sb["desired_state"].exists())
 
+            initial_state = json.dumps(
+                {
+                    "desired_connected": True,
+                    "protocol": "lightwayudp",
+                    "target": "germany-frankfurt-1",
+                    "updated_at": 100.0,
+                },
+                sort_keys=True,
+            ) + "\n"
+            sb["desired_state"].write_text(initial_state, encoding="utf-8")
             status, _, data, _ = self._run(
                 sb,
                 auth_toml,
@@ -843,6 +853,7 @@ esac
             self.assertEqual(status, 502, msg=data)
             self.assertIs(data.get("success"), False)
             self.assertTrue(data.get("message"))
+            self.assertEqual(sb["desired_state"].read_text(encoding="utf-8"), initial_state)
         finally:
             td.cleanup()
 
@@ -1254,6 +1265,16 @@ exec "{wrapped_ctl}" "$@"
                     b'{"protocol":"wireguard","region":"usa\\nnew york","allow_lan":true}',
                     "Invalid region value",
                 ),
+                (
+                    "valid allow_lan false with invalid second protocol field",
+                    b'{"allow_lan":false,"protocol":"bogus"}',
+                    "Unsupported protocol: bogus",
+                ),
+                (
+                    "valid protocol with invalid second allow_lan field",
+                    b'{"protocol":"wireguard","allow_lan":"maybe"}',
+                    "allow_lan must be true or false",
+                ),
             )
             for name, body, expected_error in invalid_cases:
                 with self.subTest(name=name):
@@ -1307,6 +1328,275 @@ exec "{wrapped_ctl}" "$@"
             self.assertTrue(state["desired_connected"])
             self.assertEqual(state["protocol"], "openvpnudp")
             self.assertEqual(state["target"], "japan-tokyo")
+        finally:
+            td.cleanup()
+
+    def test_settings_allow_lan_false_and_partial_update_semantics(self) -> None:
+        td, sb, auth_toml = self._stage()
+        try:
+            auth = auth_headers()
+            initial_state = json.dumps(
+                {
+                    "desired_connected": True,
+                    "protocol": "lightwayudp",
+                    "target": "germany-frankfurt-1",
+                    "updated_at": 100.0,
+                },
+                sort_keys=True,
+            ) + "\n"
+            sb["desired_state"].write_text(initial_state, encoding="utf-8")
+
+            for name, body, expected_allow_lan in (
+                ("boolean false", b'{"allow_lan":false}', "false"),
+                ("string false", b'{"allow_lan":"FALSE"}', "false"),
+                ("boolean true", b'{"allow_lan":true}', "true"),
+            ):
+                with self.subTest(name=name):
+                    sb["ctl_log"].write_text("", encoding="utf-8")
+                    status, _, data, _ = self._run(
+                        sb,
+                        auth_toml,
+                        build_request(
+                            "POST",
+                            "/v1/vpn/settings",
+                            headers=[*auth, ("Content-Length", str(len(body)))],
+                            body=body,
+                        ),
+                    )
+                    self.assertEqual(status, 200, msg=f"{name}: {data!r}")
+                    self.assertIs(data.get("success"), True)
+                    self.assertEqual(data.get("applied"), ["allow_lan"])
+                    self.assertEqual(data.get("region"), "")
+                    ctl_lines = [
+                        line for line in sb["ctl_log"].read_text(encoding="utf-8").splitlines() if line.strip()
+                    ]
+                    self.assertEqual(ctl_lines, [f"set allowlan {expected_allow_lan}"])
+                    self.assertEqual(sb["desired_state"].read_text(encoding="utf-8"), initial_state)
+
+            # Omitted fields, null/empty protocol or region, and unknown keys leave other settings untouched.
+            sb["ctl_log"].write_text("", encoding="utf-8")
+            body = b'{"protocol":"wireguard","region":null,"unknown":"ignored"}'
+            status, _, data, _ = self._run(
+                sb,
+                auth_toml,
+                build_request(
+                    "POST",
+                    "/v1/vpn/settings",
+                    headers=[*auth, ("Content-Length", str(len(body)))],
+                    body=body,
+                ),
+            )
+            self.assertEqual(status, 200, msg=data)
+            self.assertEqual(data, {"success": True, "applied": ["protocol"], "region": ""})
+            ctl_lines = [line for line in sb["ctl_log"].read_text(encoding="utf-8").splitlines() if line.strip()]
+            self.assertEqual(ctl_lines, ["set protocol wireguard"])
+            state = json.loads(sb["desired_state"].read_text(encoding="utf-8"))
+            self.assertTrue(state["desired_connected"])
+            self.assertEqual(state["protocol"], "wireguard")
+            self.assertEqual(state["target"], "germany-frankfurt-1")
+
+            # Unknown keys only are rejected as no supported settings.
+            sb["ctl_log"].write_text("", encoding="utf-8")
+            body = b'{"unknown":"ignored"}'
+            status, _, data, _ = self._run(
+                sb,
+                auth_toml,
+                build_request(
+                    "POST",
+                    "/v1/vpn/settings",
+                    headers=[*auth, ("Content-Length", str(len(body)))],
+                    body=body,
+                ),
+            )
+            self.assertEqual(status, 400, msg=data)
+            self.assertIs(data.get("success"), False)
+            self.assertEqual(data.get("error"), "No supported settings provided")
+            self.assertEqual(sb["ctl_log"].read_text(encoding="utf-8"), "")
+        finally:
+            td.cleanup()
+
+    def test_settings_command_failures_propagate_500_and_partial_state(self) -> None:
+        td, sb, auth_toml = self._stage()
+        try:
+            auth = auth_headers()
+            real_ctl = sb["bin"] / "expressvpnctl"
+            fail_bin = sb["tmp"] / "fail-ctl-bin"
+            fail_bin.mkdir()
+            _write_exec(
+                fail_bin / "expressvpnctl",
+                f"""#!/usr/bin/env bash
+if [[ "${{1:-}}" == "set" ]]; then
+  field="${{2:-}}"
+  case ",${{FAKE_CTL_SET_FAIL:-}}," in
+    *,"${{field}}",*)
+      printf '%s\\n' "$*" >> "${{FAKE_CTL_LOG:?}}"
+      echo "failed to set ${{field}}" >&2
+      exit 1
+      ;;
+  esac
+fi
+exec "{real_ctl}" "$@"
+""",
+            )
+            base_path = f"{fail_bin}:{self._env(sb, auth_toml)['PATH']}"
+
+            cases = (
+                (
+                    "single allow_lan false failure",
+                    b'{"allow_lan":false}',
+                    "allowlan",
+                    ["allow_lan"],
+                    [],
+                    "lightwayudp",
+                    "germany-frankfurt-1",
+                ),
+                (
+                    "protocol failure keeps prior desired protocol and applies others",
+                    b'{"protocol":"wireguard","region":"usa new york","allow_lan":false}',
+                    "protocol",
+                    ["protocol"],
+                    ["region", "allow_lan"],
+                    "lightwayudp",
+                    "usa-new-york",
+                ),
+                (
+                    "region failure keeps prior desired target and applies others",
+                    b'{"protocol":"wireguard","region":"usa new york","allow_lan":false}',
+                    "region",
+                    ["region"],
+                    ["protocol", "allow_lan"],
+                    "wireguard",
+                    "germany-frankfurt-1",
+                ),
+                (
+                    "allow_lan failure still records applied protocol and region",
+                    b'{"protocol":"wireguard","region":"usa new york","allow_lan":false}',
+                    "allowlan",
+                    ["allow_lan"],
+                    ["protocol", "region"],
+                    "wireguard",
+                    "usa-new-york",
+                ),
+                (
+                    "all settings fail leaves desired state unchanged",
+                    b'{"protocol":"wireguard","region":"usa new york","allow_lan":false}',
+                    "protocol,region,allowlan",
+                    ["protocol", "region", "allow_lan"],
+                    [],
+                    "lightwayudp",
+                    "germany-frankfurt-1",
+                ),
+            )
+            for name, body, fail_fields, expected_errors, expected_applied, exp_proto, exp_target in cases:
+                with self.subTest(name=name):
+                    initial_state = json.dumps(
+                        {
+                            "desired_connected": True,
+                            "protocol": "lightwayudp",
+                            "target": "germany-frankfurt-1",
+                            "updated_at": 100.0,
+                        },
+                        sort_keys=True,
+                    ) + "\n"
+                    sb["desired_state"].write_text(initial_state, encoding="utf-8")
+                    sb["ctl_log"].write_text("", encoding="utf-8")
+                    status, _, data, _ = self._run(
+                        sb,
+                        auth_toml,
+                        build_request(
+                            "POST",
+                            "/v1/vpn/settings",
+                            headers=[*auth, ("Content-Length", str(len(body)))],
+                            body=body,
+                        ),
+                        PATH=base_path,
+                        FAKE_CTL_SET_FAIL=fail_fields,
+                    )
+                    self.assertEqual(status, 500, msg=f"{name}: {data!r}")
+                    self.assertIs(data.get("success"), False)
+                    self.assertEqual(data.get("errors"), expected_errors)
+                    self.assertEqual(data.get("applied"), expected_applied)
+                    state = json.loads(sb["desired_state"].read_text(encoding="utf-8"))
+                    self.assertTrue(state["desired_connected"])
+                    self.assertEqual(state["protocol"], exp_proto)
+                    self.assertEqual(state["target"], exp_target)
+                    if exp_proto == "lightwayudp" and exp_target == "germany-frankfurt-1":
+                        self.assertEqual(sb["desired_state"].read_text(encoding="utf-8"), initial_state)
+        finally:
+            td.cleanup()
+
+    def test_jq_extraction_failure_returns_500_not_misleading_200(self) -> None:
+        import shutil
+
+        td, sb, auth_toml = self._stage()
+        try:
+            auth = auth_headers()
+            real_jq = shutil.which("jq")
+            self.assertIsNotNone(real_jq, "jq is required for control API tests")
+            fail_bin = sb["tmp"] / "fail-jq-bin"
+            fail_bin.mkdir()
+            _write_exec(
+                fail_bin / "jq",
+                f"""#!/usr/bin/env bash
+for arg in "$@"; do
+  if [[ -n "${{FAKE_JQ_FAIL_SUBSTR:-}}" && "$arg" == *"${{FAKE_JQ_FAIL_SUBSTR}}"* ]]; then
+    echo "simulated jq failure" >&2
+    exit 2
+  fi
+done
+exec "{real_jq}" "$@"
+""",
+            )
+            env_path = f"{fail_bin}:{self._env(sb, auth_toml)['PATH']}"
+            initial_state = json.dumps(
+                {
+                    "desired_connected": True,
+                    "protocol": "lightwayudp",
+                    "target": "germany-frankfurt-1",
+                    "updated_at": 100.0,
+                },
+                sort_keys=True,
+            ) + "\n"
+            sb["desired_state"].write_text(initial_state, encoding="utf-8")
+
+            settings_body = b'{"protocol":"wireguard","allow_lan":false}'
+            sb["ctl_log"].write_text("", encoding="utf-8")
+            status, _, data, _ = self._run(
+                sb,
+                auth_toml,
+                build_request(
+                    "POST",
+                    "/v1/vpn/settings",
+                    headers=[*auth, ("Content-Length", str(len(settings_body)))],
+                    body=settings_body,
+                ),
+                PATH=env_path,
+                FAKE_JQ_FAIL_SUBSTR='if has("allow_lan")',
+            )
+            self.assertEqual(status, 500, msg=data)
+            self.assertIs(data.get("success"), False)
+            self.assertTrue(data.get("error"))
+            self.assertEqual(sb["ctl_log"].read_text(encoding="utf-8"), "")
+            self.assertEqual(sb["desired_state"].read_text(encoding="utf-8"), initial_state)
+
+            connect_body = b'{"server":"japan tokyo"}'
+            sb["ctl_log"].write_text("", encoding="utf-8")
+            status, _, data, _ = self._run(
+                sb,
+                auth_toml,
+                build_request(
+                    "POST",
+                    "/v1/connect",
+                    headers=[*auth, ("Content-Length", str(len(connect_body)))],
+                    body=connect_body,
+                ),
+                PATH=env_path,
+                FAKE_JQ_FAIL_SUBSTR='if (.server | type) == "string"',
+            )
+            self.assertEqual(status, 500, msg=data)
+            self.assertTrue(data.get("error"))
+            self.assertEqual(sb["ctl_log"].read_text(encoding="utf-8"), "")
+            self.assertEqual(sb["desired_state"].read_text(encoding="utf-8"), initial_state)
         finally:
             td.cleanup()
 
