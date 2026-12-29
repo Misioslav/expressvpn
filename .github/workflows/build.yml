@@ -24,6 +24,30 @@ jobs:
           bash tests/expressbuild_test.sh
           bash tests/smoke_test_test.sh
 
+  runtime-tests:
+    name: Runtime and regression tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check shell and Python syntax
+        run: |
+          bash -n expressbuild.sh scripts/smoke-test.sh files/*.sh files/metrics.cgi tests/*.sh
+          python3 -m py_compile files/*.py tests/*.py
+      - name: Run runtime shell tests
+        run: |
+          bash tests/healthcheck_test.sh
+          bash tests/metrics_test.sh
+          bash tests/provenance_test.sh
+          bash tests/runtime_characterization_test.sh
+      - name: Run runtime Python regression tests
+        run: |
+          python3 tests/network_rules_test.py -v
+          python3 tests/socks_integration_test.py -v
+          python3 tests/supervisor_lifecycle_test.py -v
+          python3 tests/control_api_test.py -v
+          python3 tests/docs_alignment_test.py -v
+
   build-and-smoke:
     name: ${{ matrix.platform }}
     runs-on: ${{ matrix.runner }}

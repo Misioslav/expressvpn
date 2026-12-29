@@ -1,10 +1,6 @@
 #!/bin/bash
 set -euo pipefail
 
-xvpn_cmd() {
-    expressvpnctl "$@"
-}
-
 resolve_check_ip() {
     if [[ ${DDNS+x} ]]; then
         [[ -z ${DDNS:-} ]] && return
@@ -50,8 +46,14 @@ main() {
         exit 0
     fi
 
+    local -a curl_args=(-fsSL --max-time 10)
+    if [[ -n ${BEARER:-} ]]; then
+        curl_args+=(-H "Authorization: Bearer ${BEARER}")
+    fi
+    curl_args+=("https://ipinfo.io")
+
     local express_ip
-    if ! express_ip=$(curl -fsSL --max-time 10 -H "Authorization: Bearer ${BEARER:-}" "https://ipinfo.io" | jq -r '.ip'); then
+    if ! express_ip=$(curl "${curl_args[@]}" | jq -r '.ip'); then
         notify_healthcheck "/fail" || true
         exit 1
     fi
@@ -63,8 +65,6 @@ main() {
 
     if [[ "$target_ip" == "$express_ip" ]]; then
         notify_healthcheck "/fail" || true
-        xvpn_cmd disconnect || true
-        xvpn_cmd connect "${SERVER:-smart}" || true
         exit 1
     fi
 
