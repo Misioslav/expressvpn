@@ -124,7 +124,7 @@ assert_output_contains "Multiple platforms are not supported with 'load'" "load 
 pass "local load rejects multiple platforms"
 
 # A builder that lacks a requested platform fails before invoking buildx build.
-run_build "__unset__" arm64 "linux/amd64" 0 0 14.4.0.16799 test-repo latest push
+run_build "__unset__" arm64 "linux/amd64" 0 0 14.4.0.16799 test-repo latest push linux/amd64,linux/arm64
 assert_status 1 "push fails when the active builder lacks linux/arm64"
 assert_output_contains "linux/arm64" "missing-platform error names the requested platform"
 assert_output_contains "QEMU/binfmt" "missing-platform error mentions the QEMU/binfmt setup"
@@ -132,14 +132,25 @@ assert_output_contains "native ARM64 builder" "missing-platform error mentions a
 [[ -z "$build_line" ]] || fail "missing-platform error does not invoke buildx build"
 pass "missing builder platform fails with actionable guidance"
 
-# Push defaults to an amd64+arm64 multi-platform manifest.
+# Push defaults to linux/amd64 so existing latest/version tags stay amd64-only.
 run_build "__unset__" arm64 "linux/amd64, linux/arm64" 0 0 14.4.0.16799 test-repo latest push
 assert_status 0 "default push succeeds"
-assert_build_contains "--platform linux/amd64,linux/arm64" "default push builds both platforms"
+assert_build_contains "--platform linux/amd64" "default push builds linux/amd64"
+assert_build_not_contains "linux/arm64" "default push does not include linux/arm64"
+assert_build_contains "-t test-repo/expressvpn:latest" "default push keeps the latest tag"
 assert_build_contains "--push" "push uses buildx push"
 assert_build_not_contains "--load" "push does not load locally"
 assert_log_not_contains "system prune" "push does not prune local Docker state"
-pass "default push builds a multi-arch manifest"
+pass "default push preserves linux/amd64 latest tags"
+
+# An explicit ARM64 push targets its own tag without changing amd64 tags.
+run_build "__unset__" arm64 "linux/amd64, linux/arm64" 0 0 14.4.0.16799 test-repo 14.4.0.16799-arm64 push linux/arm64
+assert_status 0 "explicit ARM64 push succeeds"
+assert_build_contains "--platform linux/arm64" "ARM64 push builds linux/arm64"
+assert_build_not_contains "linux/amd64" "ARM64 push does not include linux/amd64"
+assert_build_contains "-t test-repo/expressvpn:14.4.0.16799-arm64" "ARM64 push uses its separate tag"
+assert_build_contains "--push" "ARM64 push publishes to the registry"
+pass "explicit ARM64 push uses a separate tag"
 
 # PLATFORMS whitespace is normalized before calling buildx.
 run_build "linux/amd64, linux/arm64" arm64 "linux/amd64, linux/arm64" 0 0 14.4.0.16799 test-repo latest push
