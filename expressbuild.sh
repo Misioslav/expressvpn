@@ -3,12 +3,13 @@ set -euo pipefail
 
 # ExpressVPN Docker Build Script
 # Builds ExpressVPN image for Debian trixie-slim on linux/amd64 and linux/arm64
+# Keeps linux/amd64 as the default push target; linux/arm64 uses its own tags
 # Supports the 64-bit ARM target only; 32-bit ARM is not supported upstream.
 
 usage() {
   echo "Usage: $0 <version> <repository> [tag] [action] [platforms]"
-  echo "Defaults: tag=latest, action=load, platforms=host architecture for load"
-  echo "Action: 'load' (local single platform) or 'push' (registry, multi-platform by default)"
+  echo "Defaults: tag=latest, action=load, platforms=host architecture for load, linux/amd64 for push"
+  echo "Action: 'load' (local single platform) or 'push' (registry)"
   echo "Platforms: comma-separated linux/amd64 and/or linux/arm64 (or PLATFORMS env)"
   exit 1
 }
@@ -134,7 +135,9 @@ main() {
 
   if [[ -z "$raw_platforms" ]]; then
     if [[ "$action" == "push" ]]; then
-      raw_platforms="linux/amd64,linux/arm64"
+      # Preserve existing latest/version tags as linux/amd64; ARM64 pushes use
+      # explicit PLATFORMS=linux/arm64 with separate -arm64 tags.
+      raw_platforms="linux/amd64"
     else
       raw_platforms="$(host_platform)"
     fi
