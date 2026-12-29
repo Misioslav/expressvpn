@@ -20,6 +20,7 @@ import time
 import unittest
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 FILES_DIR = REPO_ROOT / "files"
@@ -1362,6 +1363,213 @@ while true; do sleep 0.1; done
                 out, err = proc.communicate(timeout=5)
             self.assertEqual(proc.returncode, 0, msg=out + err)
             self.assertIn("Desired VPN state is disconnected while tunnel is active; disconnecting.", out)
+
+    def test_supervise_loop_throttles_daemon_checks_and_health_writes(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="evpn-life-") as td:
+            state_dir = Path(td)
+            env = {
+                "CONNECTION_CHECK_INTERVAL": "30.0",
+                "SERVICE_RESTART_BACKOFF_BASE": "0.2",
+                "SERVICE_RESTART_MAX_BACKOFF": "1.0",
+            }
+            with mock.patch.dict(os.environ, env, clear=False):
+                rt = supervisor.ExpressVPNRuntime()
+                rt._failure_flag = state_dir / "reconnect-failure.flag"
+                rt._health_file = state_dir / "service-health.json"
+
+                clock = [100.0]
+                ticks: list[float] = []
+                daemon_calls = 0
+                conn_calls = 0
+                write_calls = 0
+
+                class FakeProc:
+                    returncode = None
+
+                    def poll(self) -> None:
+                        return None
+
+                svc = supervisor.ManagedService(
+                    name="socks",
+                    launcher=lambda: (FakeProc(), None),
+                )
+                svc.proc = FakeProc()  # type: ignore[assignment]
+                svc.started_at = clock[0]
+
+                def fake_check(now: float | None = None) -> None:
+                    ticks.append(now if now is not None else clock[0])
+                    if len(ticks) == 5:
+                        # Simulate a child restart between daemon checks.
+                        svc.restarts = 1
+
+                def fake_wait(timeout: float) -> bool:
+                    clock[0] += timeout
+                    if len(ticks) >= 10:
+                        rt.stop_event.set()
+                    return rt.stop_event.is_set()
+
+                def fake_check_daemon() -> bool:
+                    nonlocal daemon_calls
+                    daemon_calls += 1
+                    return True
+
+                def fake_conn() -> None:
+                    nonlocal conn_calls
+                    conn_calls += 1
+
+                real_write = rt.write_health_status
+
+                def counting_write(*, force_unhealthy: bool = False) -> None:
+                    nonlocal write_calls
+                    write_calls += 1
+                    real_write(force_unhealthy=force_unhealthy)
+
+                rt.services.append(svc)
+                with (
+                    mock.patch.object(svc, "check", side_effect=fake_check),
+                    mock.patch.object(rt, "check_daemon", side_effect=fake_check_daemon),
+                    mock.patch.object(rt, "supervise_connection_once", side_effect=fake_conn),
+                    mock.patch.object(rt, "write_health_status", side_effect=counting_write),
+                    mock.patch.object(supervisor.time, "monotonic", side_effect=lambda: clock[0]),
+                    mock.patch.object(rt.stop_event, "wait", side_effect=fake_wait),
+                ):
+                    rt.supervise_loop()
+
+                # Fast child supervision ran on every tick.
+                self.assertEqual(len(ticks), 10)
+                # Daemon check and connection check ran only once during the 1s window (interval=30s).
+                self.assertEqual(daemon_calls, 1)
+                self.assertEqual(conn_calls, 1)
+                # Health JSON wrote once initially and once when socks restarted.
+                self.assertEqual(write_calls, 2)
+                self.assertTrue(rt._health_file.exists())
+                health = json.loads(rt._health_file.read_text(encoding="utf-8"))
+                self.assertEqual(health["services"]["socks"]["restarts"], 1)
+
+    def test_supervise_loop_bounds_daemon_failure_logging_and_recovers(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="evpn-life-") as td:
+            state_dir = Path(td)
+            env = {
+                "CONNECTION_CHECK_INTERVAL": "30.0",
+                "SERVICE_RESTART_BACKOFF_BASE": "0.5",
+                "SERVICE_RESTART_MAX_BACKOFF": "2.0",
+            }
+            with mock.patch.dict(os.environ, env, clear=False):
+                rt = supervisor.ExpressVPNRuntime()
+                rt._failure_flag = state_dir / "reconnect-failure.flag"
+                rt._health_file = state_dir / "service-health.json"
+                rt._init_service_name = "expressvpn-service"
+
+                clock = [100.0]
+                end_time = clock[0] + 4.0
+                daemon_up = False
+                daemon_checks = 0
+                start_attempts = 0
+                write_calls = 0
+                messages: list[str] = []
+
+                def fake_wait(timeout: float) -> bool:
+                    clock[0] += timeout
+                    if clock[0] >= end_time:
+                        rt.stop_event.set()
+                    return rt.stop_event.is_set()
+
+                def fake_check_daemon() -> bool:
+                    nonlocal daemon_checks
+                    daemon_checks += 1
+                    return daemon_up
+
+                def fake_run_cmd(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+                    nonlocal start_attempts, daemon_up
+                    start_attempts += 1
+                    if start_attempts < 3:
+                        return subprocess.CompletedProcess(argv, 1, "", "start failed")
+                    daemon_up = True
+                    return subprocess.CompletedProcess(argv, 0, "started", "")
+
+                real_write = rt.write_health_status
+
+                def counting_write(*, force_unhealthy: bool = False) -> None:
+                    nonlocal write_calls
+                    write_calls += 1
+                    real_write(force_unhealthy=force_unhealthy)
+
+                with (
+                    mock.patch.object(rt, "check_daemon", side_effect=fake_check_daemon),
+                    mock.patch.object(rt, "supervise_connection_once"),
+                    mock.patch.object(rt, "write_health_status", side_effect=counting_write),
+                    mock.patch.object(supervisor, "_run_cmd", side_effect=fake_run_cmd),
+                    mock.patch.object(supervisor, "log", side_effect=messages.append),
+                    mock.patch.object(supervisor.time, "monotonic", side_effect=lambda: clock[0]),
+                    mock.patch.object(rt.stop_event, "wait", side_effect=fake_wait),
+                ):
+                    rt.supervise_loop()
+
+                transition_logs = [m for m in messages if m == "VPN daemon check failed; attempting recovery."]
+                self.assertEqual(len(transition_logs), 1, msg=messages)
+                self.assertEqual(start_attempts, 3, msg=messages)
+                # 3 failed checks on outage/backoff attempts + 1 verification check after start succeeded.
+                self.assertEqual(daemon_checks, 4)
+                self.assertTrue(rt.daemon_status.running)
+                self.assertEqual(rt.daemon_status.restarts, 1)
+                self.assertEqual(rt.daemon_status.consecutive_failures, 0)
+                # Writes only on state changes (failure #1, failure #2, recovered).
+                self.assertEqual(write_calls, 3)
+
+    def test_supervise_loop_periodic_health_write_and_daemon_self_recovery(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="evpn-life-") as td:
+            state_dir = Path(td)
+            env = {
+                "CONNECTION_CHECK_INTERVAL": "1.0",
+                "SERVICE_RESTART_BACKOFF_BASE": "0.5",
+                "SERVICE_RESTART_MAX_BACKOFF": "2.0",
+            }
+            with mock.patch.dict(os.environ, env, clear=False):
+                rt = supervisor.ExpressVPNRuntime()
+                rt._failure_flag = state_dir / "reconnect-failure.flag"
+                rt._health_file = state_dir / "service-health.json"
+                rt._init_service_name = "expressvpn-service"
+
+                clock = [100.0]
+                end_time = clock[0] + 2.5
+                write_calls = 0
+                messages: list[str] = []
+
+                def fake_wait(timeout: float) -> bool:
+                    clock[0] += timeout
+                    if clock[0] >= end_time:
+                        rt.stop_event.set()
+                    return rt.stop_event.is_set()
+
+                def fake_check_daemon() -> bool:
+                    # Down at t=0, comes back externally before the next backoff check.
+                    return clock[0] >= 100.4
+
+                def counting_write(*, force_unhealthy: bool = False) -> None:
+                    nonlocal write_calls
+                    write_calls += 1
+
+                with (
+                    mock.patch.object(rt, "check_daemon", side_effect=fake_check_daemon),
+                    mock.patch.object(rt, "supervise_connection_once"),
+                    mock.patch.object(rt, "write_health_status", side_effect=counting_write),
+                    mock.patch.object(
+                        supervisor,
+                        "_run_cmd",
+                        return_value=subprocess.CompletedProcess(["service"], 1, "", "boom"),
+                    ),
+                    mock.patch.object(supervisor, "log", side_effect=messages.append),
+                    mock.patch.object(supervisor.time, "monotonic", side_effect=lambda: clock[0]),
+                    mock.patch.object(rt.stop_event, "wait", side_effect=fake_wait),
+                ):
+                    rt.supervise_loop()
+
+                self.assertIn("VPN daemon check failed; attempting recovery.", messages)
+                self.assertIn("VPN daemon check recovered.", messages)
+                self.assertTrue(rt.daemon_status.running)
+                # Initial unhealthy (t=0), recovered (t=0.5), periodic refresh at t=1.5 (and t=2.5 if reached).
+                self.assertGreaterEqual(write_calls, 3)
+                self.assertLessEqual(write_calls, 4)
 
 
 if __name__ == "__main__":
