@@ -13,6 +13,14 @@ usage() {
   exit 1
 }
 
+trim() {
+  printf '%s' "$1" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//'
+}
+
+builder_guidance() {
+  echo "Configure a multi-platform builder with QEMU/binfmt (for example docker-container driver) or a native ARM64 builder, then retry." >&2
+}
+
 host_platform() {
   local machine
   machine="$(uname -m)"
@@ -28,10 +36,10 @@ host_platform() {
 
 normalize_platforms() {
   local raw="$1" platform normalized=""
-  local -a requested
-  IFS=',' read -r -a requested <<<"$raw"
-  for platform in "${requested[@]}"; do
-    platform="$(printf '%s' "$platform" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+  local -a requested_platforms
+  IFS=',' read -r -a requested_platforms <<<"$raw"
+  for platform in "${requested_platforms[@]}"; do
+    platform="$(trim "$platform")"
     case "$platform" in
       linux/amd64|linux/arm64) ;;
       *)
@@ -52,29 +60,29 @@ builder_platforms() {
   local output platforms
   if ! output="$(docker buildx inspect --bootstrap 2>/dev/null)"; then
     echo "Unable to inspect the active buildx builder." >&2
-    echo "Configure a multi-platform builder with QEMU/binfmt (for example docker-container driver) or a native ARM64 builder, then retry." >&2
+    builder_guidance
     return 1
   fi
-  platforms="$(printf '%s\n' "$output" | sed -n 's/^[[:space:]]*Platforms:[[:space:]]*//p' | head -n 1)"
+  platforms="$(printf '%s\n' "$output" | sed -n 's/^[[:space:]]*Platforms:[[:space:]]*//p' | tr '\n' ',' | sed 's/,$//')"
   if [[ -z "$platforms" ]]; then
     echo "Unable to determine the active buildx builder platforms." >&2
-    echo "Configure a multi-platform builder with QEMU/binfmt (for example docker-container driver) or a native ARM64 builder, then retry." >&2
+    builder_guidance
     return 1
   fi
   printf '%s\n' "$platforms"
 }
 
 check_builder_support() {
-  local requested="$1" supported entry requested_platform
+  local requested_csv="$1" supported_csv entry requested_platform
   local -a entries requested_platforms
-  supported="$(builder_platforms)" || return 1
+  supported_csv="$(builder_platforms)" || return 1
 
-  IFS=',' read -r -a requested_platforms <<<"$requested"
+  IFS=',' read -r -a requested_platforms <<<"$requested_csv"
   for requested_platform in "${requested_platforms[@]}"; do
     local found=0
-    IFS=',' read -r -a entries <<<"$supported"
+    IFS=',' read -r -a entries <<<"$supported_csv"
     for entry in "${entries[@]}"; do
-      entry="$(printf '%s' "$entry" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+      entry="$(trim "$entry")"
       if [[ "$entry" == "$requested_platform" || "$entry" == "$requested_platform"/* ]]; then
         found=1
         break
@@ -82,7 +90,7 @@ check_builder_support() {
     done
     if [[ "$found" -ne 1 ]]; then
       echo "Requested platform '${requested_platform}' is not supported by the active buildx builder." >&2
-      echo "Configure a multi-platform builder with QEMU/binfmt (for example docker-container driver) or a native ARM64 builder, then retry." >&2
+      builder_guidance
       return 1
     fi
   done

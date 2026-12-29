@@ -12,14 +12,17 @@ permissions:
 
 jobs:
   build-script-tests:
-    name: Build script tests
+    name: Shell tests
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
       - name: Check shell syntax
-        run: bash -n expressbuild.sh scripts/smoke-test.sh tests/expressbuild_test.sh
-      - name: Run build script tests
-        run: bash tests/expressbuild_test.sh
+        run: bash -n expressbuild.sh scripts/smoke-test.sh tests/expressbuild_test.sh tests/smoke_test_test.sh
+      - name: Run shell tests
+        run: |
+          bash tests/expressbuild_test.sh
+          bash tests/smoke_test_test.sh
 
   build-and-smoke:
     name: ${{ matrix.platform }}
@@ -37,6 +40,11 @@ jobs:
             slug: arm64
     steps:
       - uses: actions/checkout@v4
+      - name: Read ExpressVPN version
+        id: expressvpn-version
+        run: |
+          version="$(sed -n 's/^ARG EXPRESSVPN_VERSION="\([^"]*\)".*/\1/p' Dockerfile | head -n 1)"
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
       - name: Build image
@@ -45,4 +53,4 @@ jobs:
           echo "IMAGE=${image}" >> "$GITHUB_ENV"
           docker buildx build --platform "${{ matrix.platform }}" -t "$image" --load .
       - name: Smoke test
-        run: bash scripts/smoke-test.sh "$IMAGE" "${{ matrix.platform }}"
+        run: bash scripts/smoke-test.sh "$IMAGE" "${{ matrix.platform }}" "${{ steps.expressvpn-version.outputs.version }}"

@@ -428,7 +428,9 @@ docker buildx build --platform linux/arm64 -t local/expressvpn:arm64 --load .
 bash scripts/smoke-test.sh local/expressvpn:arm64 linux/arm64
 ```
 
-The same smoke test runs on CI for `linux/amd64` (native `ubuntu-latest`) and `linux/arm64` (native `ubuntu-24.04-arm`). It does not need an ExpressVPN account or a TUN device; a live VPN connection still requires a real account, `/dev/net/tun` and `NET_ADMIN`.
+The same smoke test runs on CI for `linux/amd64` (native `ubuntu-latest`) and `linux/arm64` (native `ubuntu-24.04-arm`). `scripts/smoke-test.sh <image> <platform> [expressvpn-version]` checks the exact ExpressVPN version when supplied (or via `EXPRESSVPN_VERSION`) and otherwise expects the `14.4` series. It does not need an ExpressVPN account or a TUN device; a live VPN connection still requires a real account, `/dev/net/tun` and `NET_ADMIN`.
+
+If the native `ubuntu-24.04-arm` runner is unavailable (for example in a fork), run the ARM64 job on `ubuntu-latest` with QEMU enabled (`docker/setup-qemu-action@v3` with `platforms: arm64`) before the same build and smoke-test commands.
 
 ## Download
 

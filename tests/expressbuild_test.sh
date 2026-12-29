@@ -17,12 +17,8 @@ if [[ "${1:-}" == "buildx" && "${2:-}" == "inspect" ]]; then
     exit 1
   fi
   printf 'Name: fake\n'
-  if [[ "${FAKE_DOCKER_PLATFORMS+x}" == "x" ]]; then
-    if [[ -n "${FAKE_DOCKER_PLATFORMS}" ]]; then
-      printf 'Platforms: %s\n' "${FAKE_DOCKER_PLATFORMS}"
-    fi
-  else
-    printf 'Platforms: linux/amd64, linux/arm64\n'
+  if [[ -n "${FAKE_DOCKER_PLATFORMS:-}" ]]; then
+    printf 'Platforms: %s\n' "${FAKE_DOCKER_PLATFORMS}"
   fi
   exit 0
 fi
@@ -38,11 +34,11 @@ EOF
 
 cat >"$tmp/bin/uname" <<'EOF'
 #!/usr/bin/env bash
-if [[ "${1:-}" == "-m" ]]; then
-  printf '%s\n' "${FAKE_UNAME_M:-arm64}"
-  exit 0
+if [[ "${1:-}" != "-m" ]]; then
+  echo "fake uname only supports -m" >&2
+  exit 1
 fi
-exec /usr/bin/uname "$@"
+printf '%s\n' "${FAKE_UNAME_M:-arm64}"
 EOF
 
 chmod +x "$tmp/bin/docker" "$tmp/bin/uname"
@@ -65,7 +61,6 @@ run_build() {
   fi
   rc=$?
   set -e
-  output=$(cat "$tmp/out")
   build_line=$(grep -F 'buildx build' "$tmp/docker.log" | tail -n 1 || true)
 }
 
@@ -100,6 +95,16 @@ assert_build_not_contains() {
   fi
 }
 
+assert_log_contains() {
+  grep -Fq -- "$1" "$tmp/docker.log" || fail "$2 (missing in docker log: $1)"
+}
+
+assert_log_not_contains() {
+  if grep -Fq -- "$1" "$tmp/docker.log"; then
+    fail "$2 (unexpected in docker log: $1)"
+  fi
+}
+
 # Local load defaults to the host architecture and preserves CLI defaults.
 run_build "__unset__" arm64 "linux/amd64, linux/arm64" 0 0 14.4.0.16799 test-repo
 assert_status 0 "load on arm64 host succeeds"
@@ -108,6 +113,7 @@ assert_build_contains "--load" "default action is load"
 assert_build_contains "-t test-repo/expressvpn:latest" "default tag is latest"
 assert_build_contains "--build-arg EXPRESSVPN_VERSION=14.4.0.16799" "version build arg is passed"
 assert_build_contains "--build-arg DISTRIBUTION=trixie-slim" "distribution build arg is passed"
+assert_log_contains "system prune -a -f --volumes" "load preserves existing prune behavior"
 pass "local load defaults to host architecture and preserves CLI defaults"
 
 # Local load rejects multiple platforms before invoking buildx.
@@ -132,10 +138,14 @@ assert_status 0 "default push succeeds"
 assert_build_contains "--platform linux/amd64,linux/arm64" "default push builds both platforms"
 assert_build_contains "--push" "push uses buildx push"
 assert_build_not_contains "--load" "push does not load locally"
-if grep -Fq 'system prune' "$tmp/docker.log"; then
-  fail "push does not prune local Docker state"
-fi
+assert_log_not_contains "system prune" "push does not prune local Docker state"
 pass "default push builds a multi-arch manifest"
+
+# PLATFORMS whitespace is normalized before calling buildx.
+run_build "linux/amd64, linux/arm64" arm64 "linux/amd64, linux/arm64" 0 0 14.4.0.16799 test-repo latest push
+assert_status 0 "push with spaced PLATFORMS succeeds"
+assert_build_contains "--platform linux/amd64,linux/arm64" "PLATFORMS whitespace is normalized"
+pass "PLATFORMS whitespace is normalized"
 
 # PLATFORMS and the fifth argument select push platforms; the argument wins.
 run_build "linux/arm64" arm64 "linux/amd64, linux/arm64" 0 0 14.4.0.16799 test-repo latest push
@@ -184,5 +194,32 @@ assert_status 1 "missing builder platform list aborts the build"
 assert_output_contains "Unable to determine the active buildx builder platforms" "missing platform list is reported"
 [[ -z "$build_line" ]] || fail "missing platform list does not invoke buildx build"
 pass "missing builder platform list aborts with guidance"
+
+# Invalid actions, unsupported host architectures, and missing arguments fail clearly.
+run_build "__unset__" arm64 "linux/amd64, linux/arm64" 0 0 14.4.0.16799 test-repo latest deploy
+assert_status 1 "unsupported action is rejected"
+assert_output_contains "Unsupported action 'deploy'" "unsupported action error names the action"
+[[ -z "$build_line" ]] || fail "unsupported action does not invoke buildx build"
+pass "unsupported action is rejected"
+
+run_build "__unset__" sparc64 "linux/amd64, linux/arm64" 0 0 14.4.0.16799 test-repo
+assert_status 1 "unsupported host architecture is rejected"
+assert_output_contains "Unsupported host architecture 'sparc64'" "unsupported host error names the architecture"
+[[ -z "$build_line" ]] || fail "unsupported host architecture does not invoke buildx build"
+pass "unsupported host architecture is rejected"
+
+run_build "__unset__" arm64 "linux/amd64, linux/arm64" 0 0 14.4.0.16799
+assert_status 1 "missing required arguments print usage"
+assert_output_contains "Usage:" "usage is printed for missing arguments"
+[[ -z "$build_line" ]] || fail "missing arguments do not invoke buildx build"
+pass "missing required arguments print usage"
+
+# Build failures propagate and do not run load cleanup.
+run_build "__unset__" arm64 "linux/amd64, linux/arm64" 0 1 14.4.0.16799 test-repo
+assert_status 1 "buildx build failure is propagated"
+assert_output_contains "build failed" "build failure output is preserved"
+[[ -n "$build_line" ]] || fail "build failure test reaches buildx build"
+assert_log_not_contains "system prune" "failed load build does not prune local Docker state"
+pass "build failure propagates without cleanup"
 
 printf 'all expressbuild.sh tests passed\n'

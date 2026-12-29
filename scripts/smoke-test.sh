@@ -2,15 +2,27 @@
 set -euo pipefail
 
 usage() {
-  echo "Usage: $0 <image> <platform>"
+  echo "Usage: $0 <image> <platform> [expressvpn-version]"
   echo "Platform: linux/amd64 or linux/arm64"
+  echo "Version: optional expected ExpressVPN version, default checks the 14.4 series"
   exit 1
 }
 
-[[ $# -eq 2 ]] || usage
+[[ $# -ge 2 && $# -le 3 ]] || usage
 
 image="$1"
 platform="$2"
+expected_version="${3:-${EXPRESSVPN_VERSION:-}}"
+
+if [[ -n "$expected_version" ]]; then
+  if ! grep -Eq '^[0-9]+(\.[0-9]+)+$' <<<"$expected_version"; then
+    echo "Invalid ExpressVPN version '${expected_version}'. Use digits separated by dots, for example 14.4.0.16799." >&2
+    exit 1
+  fi
+  version_pattern="^$(printf '%s' "$expected_version" | sed 's/\./[.+]/g')([^0-9]|$)"
+else
+  version_pattern='^14\.4([.+]|$)'
+fi
 
 case "$platform" in
   linux/amd64)
@@ -38,6 +50,7 @@ check_fail() {
 [[ -n "${SMOKE_PLATFORM:-}" ]] || check_fail "smoke-platform: SMOKE_PLATFORM is not set"
 [[ -n "${SMOKE_EXPECTED_UNAME:-}" ]] || check_fail "smoke-platform: SMOKE_EXPECTED_UNAME is not set"
 [[ -n "${SMOKE_EXPECTED_MACHINE:-}" ]] || check_fail "smoke-platform: SMOKE_EXPECTED_MACHINE is not set"
+[[ -n "${SMOKE_VERSION_PATTERN:-}" ]] || check_fail "smoke-platform: SMOKE_VERSION_PATTERN is not set"
 
 actual_uname="$(uname -m)"
 [[ "$actual_uname" == "$SMOKE_EXPECTED_UNAME" ]] || check_fail "uname-m: expected ${SMOKE_EXPECTED_UNAME}, got ${actual_uname}"
@@ -59,6 +72,20 @@ done < <(find /opt/expressvpn/bin -type f -print0 | sort -z)
 [[ "$elf_count" -gt 0 ]] || check_fail "elf-architecture: no ELF files found in /opt/expressvpn/bin"
 echo "ok - elf-architecture: ${elf_count} ELF files have machine ${SMOKE_EXPECTED_MACHINE}"
 
+check_expressvpn_version() {
+  local check_name="$1"
+  shift
+  local output
+  if ! output="$("$@" 2>&1)"; then
+    check_fail "${check_name}: command failed: $*"
+  fi
+  [[ -n "$output" ]] || check_fail "${check_name}: empty version output"
+  if ! grep -Eq "$SMOKE_VERSION_PATTERN" <<<"$output"; then
+    check_fail "${check_name}: version output '${output}' does not match '${SMOKE_VERSION_PATTERN}'"
+  fi
+  echo "ok - ${check_name}: ${output}"
+}
+
 run_version_check() {
   local check_name="$1"
   shift
@@ -70,8 +97,8 @@ run_version_check() {
   echo "ok - ${check_name}: ${output}"
 }
 
-run_version_check "expressvpnctl-version" expressvpnctl --version
-run_version_check "expressvpn-daemon-version" /opt/expressvpn/bin/expressvpn-daemon --version
+check_expressvpn_version "expressvpnctl-version" expressvpnctl --version
+check_expressvpn_version "expressvpn-daemon-version" /opt/expressvpn/bin/expressvpn-daemon --version
 run_version_check "cloudflare-speed-cli-version" cloudflare-speed-cli --version
 
 microsocks_output="$(microsocks -h 2>&1 || true)"
@@ -131,6 +158,7 @@ if ! docker run --rm --platform "$platform" \
   --env SMOKE_PLATFORM="$platform" \
   --env SMOKE_EXPECTED_UNAME="$expected_uname" \
   --env SMOKE_EXPECTED_MACHINE="$expected_machine" \
+  --env SMOKE_VERSION_PATTERN="$version_pattern" \
   --entrypoint /bin/bash "$image" -c "$check_script"; then
   echo "FAIL: docker-run: smoke test container failed for ${platform}" >&2
   exit 1
