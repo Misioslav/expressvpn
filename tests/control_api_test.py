@@ -439,11 +439,12 @@ esac
                     self.assertEqual(status, expected, msg=data)
                     self.assertIn("error", data)
 
-            # Valid environment roles and explicit none opt-in.
+            # Valid environment roles require explicit routes (including "*" for unrestricted access).
             env_basic = {
                 "CONTROL_AUTH_TYPE": "basic",
                 "CONTROL_AUTH_USER": "envadmin",
                 "CONTROL_AUTH_PASSWORD": "env-pass",
+                "CONTROL_AUTH_ROUTES": "*",
             }
             status, _, data, _ = self._run(
                 sb,
@@ -463,6 +464,88 @@ esac
                 **env_basic,
             )
             self.assertEqual(status, 401, msg=data)
+
+            # Unset, empty, or whitespace/comma-only CONTROL_AUTH_ROUTES fail closed with 403.
+            env_basic_header = [("Authorization", "Basic " + base64.b64encode(b"envadmin:env-pass").decode())]
+            for label, env_base, req_headers in (
+                ("basic", {k: v for k, v in env_basic.items() if k != "CONTROL_AUTH_ROUTES"}, env_basic_header),
+                (
+                    "api_key",
+                    {"CONTROL_AUTH_TYPE": "api_key", "CONTROL_API_KEY": "env-api-key"},
+                    [("X-API-Key", "env-api-key")],
+                ),
+                ("none", {"CONTROL_AUTH_TYPE": "none"}, []),
+            ):
+                for routes_label, route_override in (
+                    ("unset", {}),
+                    ("empty", {"CONTROL_AUTH_ROUTES": ""}),
+                    ("whitespace-commas", {"CONTROL_AUTH_ROUTES": " ,  , "}),
+                ):
+                    with self.subTest(env_auth=label, routes=routes_label):
+                        env_vars = dict(env_base)
+                        env_vars.update(route_override)
+                        status, _, data, proc = self._run(
+                            sb,
+                            missing,
+                            build_request("GET", "/v1/health", headers=req_headers),
+                            **env_vars,
+                        )
+                        self.assertEqual(status, 403, msg=f"{label}/{routes_label}: {data!r}")
+                        self.assertIn("Route not permitted", data.get("error", ""))
+                        stderr = proc.stderr.decode(errors="replace")
+                        self.assertIn("no routes configured", stderr)
+                        self.assertNotIn("env-pass", stderr)
+                        self.assertNotIn("env-api-key", stderr)
+
+            env_api_key_wildcard = {
+                "CONTROL_AUTH_TYPE": "api_key",
+                "CONTROL_API_KEY": "env-api-key",
+                "CONTROL_AUTH_ROUTES": " * ",
+            }
+            status, _, data, _ = self._run(
+                sb,
+                missing,
+                build_request("GET", "/v1/status", headers=[("X-API-Key", "env-api-key")]),
+                **env_api_key_wildcard,
+            )
+            self.assertEqual(status, 200, msg=data)
+            status, _, data, _ = self._run(
+                sb,
+                missing,
+                build_request("GET", "/v1/status"),
+                **env_api_key_wildcard,
+            )
+            self.assertEqual(status, 401, msg=data)
+
+            env_none_wildcard = {"CONTROL_AUTH_TYPE": "none", "CONTROL_AUTH_ROUTES": "*"}
+            status, _, data, _ = self._run(
+                sb,
+                missing,
+                build_request("GET", "/v1/status"),
+                **env_none_wildcard,
+            )
+            self.assertEqual(status, 200, msg=data)
+
+            env_basic_bounded = {
+                "CONTROL_AUTH_TYPE": "basic",
+                "CONTROL_AUTH_USER": "envadmin",
+                "CONTROL_AUTH_PASSWORD": "env-pass",
+                "CONTROL_AUTH_ROUTES": "GET /v1/health",
+            }
+            status, _, data, _ = self._run(
+                sb,
+                missing,
+                build_request("GET", "/v1/health", headers=env_basic_header),
+                **env_basic_bounded,
+            )
+            self.assertEqual(status, 200, msg=data)
+            status, _, data, _ = self._run(
+                sb,
+                missing,
+                build_request("GET", "/v1/status", headers=env_basic_header),
+                **env_basic_bounded,
+            )
+            self.assertEqual(status, 403, msg=data)
 
             env_api_key = {
                 "CONTROL_AUTH_TYPE": "api_key",
@@ -531,20 +614,121 @@ esac
     def test_auth_routes_reload_and_secret_safety(self) -> None:
         td, sb, auth_toml = self._stage()
         try:
-            # Valid route allowlists: empty routes wildcard and explicit routes.
-            wildcard_toml = sb["tmp"] / "wildcard.toml"
-            wildcard_toml.write_text(
-                '[[roles]]\nname = "admin"\nauth = "basic"\n'
-                'username = "admin"\npassword = "pw"\n',
+            # Missing, empty, or whitespace-only TOML routes fail closed with 403;
+            # explicit routes = ["*"] is required for unrestricted access.
+            basic = [("Authorization", "Basic " + base64.b64encode(b"admin:pw").decode())]
+            for auth_label, auth_block, req_headers in (
+                (
+                    "basic",
+                    'auth = "basic"\nusername = "admin"\npassword = "pw"\n',
+                    basic,
+                ),
+                (
+                    "api_key",
+                    'auth = "api_key"\napi_key = "role-secret-key"\n',
+                    [("X-API-Key", "role-secret-key")],
+                ),
+                (
+                    "none",
+                    'auth = "none"\n',
+                    [],
+                ),
+            ):
+                for routes_label, routes_line in (
+                    ("missing", ""),
+                    ("empty", "routes = []\n"),
+                    ("whitespace", 'routes = ["", "   "]\n'),
+                ):
+                    with self.subTest(toml_auth=auth_label, routes=routes_label):
+                        cfg = sb["tmp"] / f"{auth_label}-{routes_label}.toml"
+                        cfg.write_text(
+                            f'[[roles]]\nname = "{auth_label}-role"\n{routes_line}{auth_block}',
+                            encoding="utf-8",
+                        )
+                        status, _, data, proc = self._run(
+                            sb,
+                            cfg,
+                            build_request("GET", "/v1/status", headers=req_headers),
+                        )
+                        self.assertEqual(status, 403, msg=f"{auth_label}/{routes_label}: {data!r}")
+                        self.assertIn("Route not permitted", data.get("error", ""))
+                        stderr = proc.stderr.decode(errors="replace")
+                        self.assertIn("no routes configured", stderr)
+                        self.assertNotIn("role-secret-key", stderr)
+
+                with self.subTest(toml_auth=auth_label, routes="wildcard"):
+                    cfg = sb["tmp"] / f"{auth_label}-wildcard.toml"
+                    cfg.write_text(
+                        f'[[roles]]\nname = "{auth_label}-wild"\nroutes = ["*"]\n{auth_block}',
+                        encoding="utf-8",
+                    )
+                    status, _, data, _ = self._run(
+                        sb,
+                        cfg,
+                        build_request("GET", "/v1/status", headers=req_headers),
+                    )
+                    self.assertEqual(status, 200, msg=f"{auth_label}/wildcard: {data!r}")
+                    if auth_label != "none":
+                        status, _, data, _ = self._run(
+                            sb,
+                            cfg,
+                            build_request("GET", "/v1/status"),
+                        )
+                        self.assertEqual(status, 401, msg=f"{auth_label}/wildcard unauth: {data!r}")
+
+            # Bounded allowlist for basic auth.
+            basic_bounded_toml = sb["tmp"] / "basic-bounded.toml"
+            basic_bounded_toml.write_text(
+                '[[roles]]\nname = "basic-ro"\nroutes = ["GET /v1/health"]\n'
+                'auth = "basic"\nusername = "admin"\npassword = "pw"\n',
                 encoding="utf-8",
             )
-            basic = [("Authorization", "Basic " + base64.b64encode(b"admin:pw").decode())]
             status, _, data, _ = self._run(
                 sb,
-                wildcard_toml,
-                build_request("GET", "/v1/status", headers=basic),
+                basic_bounded_toml,
+                build_request("GET", "/v1/health", headers=basic),
             )
             self.assertEqual(status, 200, msg=data)
+            status, _, data, _ = self._run(
+                sb,
+                basic_bounded_toml,
+                build_request("GET", "/v1/status", headers=basic),
+            )
+            self.assertEqual(status, 403, msg=data)
+
+            # Empty routes on one role never widen access alongside another bounded role.
+            mixed_toml = sb["tmp"] / "mixed-routes.toml"
+            mixed_toml.write_text(
+                '[[roles]]\nname = "disabled"\nroutes = []\n'
+                'auth = "basic"\nusername = "admin"\npassword = "pw"\n\n'
+                '[[roles]]\nname = "readonly"\nroutes = ["GET /v1/health"]\n'
+                'auth = "apikey"\napikey = "key-1"\n',
+                encoding="utf-8",
+            )
+            status, _, data, _ = self._run(
+                sb,
+                mixed_toml,
+                build_request("GET", "/v1/health", headers=basic),
+            )
+            self.assertEqual(status, 401, msg=data)
+            status, _, data, _ = self._run(
+                sb,
+                mixed_toml,
+                build_request("GET", "/v1/status", headers=basic),
+            )
+            self.assertEqual(status, 403, msg=data)
+            status, _, data, _ = self._run(
+                sb,
+                mixed_toml,
+                build_request("GET", "/v1/health", headers=[("X-API-Key", "key-1")]),
+            )
+            self.assertEqual(status, 200, msg=data)
+            status, _, data, _ = self._run(
+                sb,
+                mixed_toml,
+                build_request("GET", "/v1/status", headers=[("X-API-Key", "key-1")]),
+            )
+            self.assertEqual(status, 403, msg=data)
 
             explicit_toml = sb["tmp"] / "explicit.toml"
             explicit_toml.write_text(
@@ -602,7 +786,7 @@ esac
             # Config reload: new credentials work, old credentials fail.
             reload_toml = sb["tmp"] / "reload.toml"
             reload_toml.write_text(
-                '[[roles]]\nname = "admin"\nauth = "basic"\n'
+                '[[roles]]\nname = "admin"\nroutes = ["*"]\nauth = "basic"\n'
                 'username = "admin"\npassword = "old-pw"\n',
                 encoding="utf-8",
             )
@@ -615,7 +799,7 @@ esac
             )
             self.assertEqual(status, 200)
             reload_toml.write_text(
-                '[[roles]]\nname = "admin"\nauth = "basic"\n'
+                '[[roles]]\nname = "admin"\nroutes = ["*"]\nauth = "basic"\n'
                 'username = "admin"\npassword = "new-pw"\n',
                 encoding="utf-8",
             )

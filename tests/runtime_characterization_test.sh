@@ -1122,14 +1122,24 @@ else
   fail_case "missing AUTH_CONFIG and no env role fails closed with 500 JSON error" "$f01_out"
 fi
 
-f01_none_out=$(printf 'GET /v1/health HTTP/1.1\r\nHost: localhost\r\n\r\n' | \
-  env -u CONTROL_AUTH_USER -u CONTROL_AUTH_PASSWORD -u CONTROL_API_KEY \
+f01_none_default_out=$(printf 'GET /v1/health HTTP/1.1\r\nHost: localhost\r\n\r\n' | \
+  env -u CONTROL_AUTH_USER -u CONTROL_AUTH_PASSWORD -u CONTROL_API_KEY -u CONTROL_AUTH_ROUTES \
   CONTROL_AUTH_TYPE=none AUTH_CONFIG="$tmp/does-not-exist.toml" \
   bash "$tmp/expressvpn/control-server.sh" --handle 2>/dev/null)
-if grep -Fq "HTTP/1.1 200 OK" <<<"$f01_none_out"; then
-  pass_case "explicit CONTROL_AUTH_TYPE=none allows anonymous access when explicitly configured"
+if grep -Fq "HTTP/1.1 403 Forbidden" <<<"$f01_none_default_out"; then
+  pass_case "CONTROL_AUTH_TYPE=none without CONTROL_AUTH_ROUTES fails closed with 403"
 else
-  fail_case "explicit CONTROL_AUTH_TYPE=none allows anonymous access when explicitly configured" "$f01_none_out"
+  fail_case "CONTROL_AUTH_TYPE=none without CONTROL_AUTH_ROUTES fails closed with 403" "$f01_none_default_out"
+fi
+
+f01_none_out=$(printf 'GET /v1/health HTTP/1.1\r\nHost: localhost\r\n\r\n' | \
+  env -u CONTROL_AUTH_USER -u CONTROL_AUTH_PASSWORD -u CONTROL_API_KEY \
+  CONTROL_AUTH_TYPE=none CONTROL_AUTH_ROUTES='*' AUTH_CONFIG="$tmp/does-not-exist.toml" \
+  bash "$tmp/expressvpn/control-server.sh" --handle 2>/dev/null)
+if grep -Fq "HTTP/1.1 200 OK" <<<"$f01_none_out"; then
+  pass_case "explicit CONTROL_AUTH_TYPE=none with CONTROL_AUTH_ROUTES=* allows anonymous access"
+else
+  fail_case "explicit CONTROL_AUTH_TYPE=none with CONTROL_AUTH_ROUTES=* allows anonymous access" "$f01_none_out"
 fi
 
 # F-07 fixed in E04 4.2: empty roles = [] TOML fails closed as 500 config error.

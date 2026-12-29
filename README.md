@@ -39,7 +39,8 @@ A containerized ExpressVPN client with a supervised runtime, optional SOCKS5 pro
 
 This runtime hardens behavior that previously failed open or degraded silently:
 
-- **Control API fails closed.** Enabling `CONTROL_SERVER=on` without a valid `AUTH_CONFIG` or `CONTROL_AUTH_TYPE` returns `500` JSON configuration errors instead of allowing anonymous access. Missing files, malformed TOML, empty roles, unknown auth types and missing credentials all fail closed. Anonymous access requires the explicit `CONTROL_AUTH_TYPE=none` opt-in or an `auth = "none"` TOML role, optionally limited with `routes`.
+- **Control API fails closed.** Enabling `CONTROL_SERVER=on` without a valid `AUTH_CONFIG` or `CONTROL_AUTH_TYPE` returns `500` JSON configuration errors instead of allowing anonymous access. Missing files, malformed TOML, empty roles, unknown auth types and missing credentials all fail closed. Anonymous access requires the explicit `CONTROL_AUTH_TYPE=none` opt-in or an `auth = "none"` TOML role, scoped with `routes` (or explicit `routes = ["*"]` / `CONTROL_AUTH_ROUTES="*"`).
+- **Role routes fail closed.** Omitting `routes` or setting `routes = []` in a TOML role—or leaving `CONTROL_AUTH_ROUTES` unset or empty for environment-backed auth—no longer grants unrestricted access; it denies all routes with `403` JSON. Existing configs that relied on implicit wildcard access must explicitly set `routes = ["*"]` (or `CONTROL_AUTH_ROUTES="*"`) or list the exact `"METHOD /path"` entries they need.
 - **Request validation.** Malformed or invalid JSON returns `400` JSON; oversized bodies return `413`; forbidden routes return `403`; unknown paths return `404` and unsupported methods return `405` once the request is permitted by the matched role; helper failures return `500`/`502` JSON instead of an empty `200 OK`.
 - **SOCKS5 validation and secrecy.** Half-configured credentials, `SOCKS_AUTH_ONCE=true` or `SOCKS_WHITELIST` without credentials, and invalid `SOCKS_PORT` values stop startup. With credentials, `microsocks` runs with `-0` argv scrubbing; credentials are not written to logs, metrics or state.
 - **Healthcheck auth header.** An empty or unset `BEARER` omits the Authorization header entirely when calling `ipinfo.io`; healthchecks.io notifications never include it.
@@ -183,7 +184,7 @@ Defaults below match the `Dockerfile` defaults or the runtime fallback when a va
 | `CONTROL_AUTH_USER` | Fallback basic auth username | (empty) |
 | `CONTROL_AUTH_PASSWORD` | Fallback basic auth password | (empty) |
 | `CONTROL_API_KEY` | Fallback API key | (empty) |
-| `CONTROL_AUTH_ROUTES` | Fallback env role route allowlist: comma-separated `METHOD /path` entries or `*` | `*` |
+| `CONTROL_AUTH_ROUTES` | Fallback env role route allowlist: comma-separated `METHOD /path` entries or `*`; unset/empty denies all routes | (empty) |
 | `CONTROL_MAX_REQUEST_LINE_BYTES` | Maximum HTTP request-line size | `8192` |
 | `CONTROL_MAX_HEADER_BYTES` | Maximum total HTTP header size | `32768` |
 | `CONTROL_MAX_HEADER_COUNT` | Maximum HTTP header count | `100` |
@@ -343,7 +344,7 @@ Supported role fields:
 - `auth = "basic"` requires `username` and `password`.
 - `auth = "api_key"` or `"apikey"` requires `api_key` or `apikey`.
 - `auth = "none"` explicitly allows anonymous access for that role's routes.
-- `routes` is a list of exact `"METHOD /path"` entries or `"*"`. An omitted or empty `routes` list allows all routes for that role.
+- `routes` is a list of exact `"METHOD /path"` entries or `"*"`. An omitted, empty or whitespace-only `routes` list denies all routes (`403`); set `routes = ["*"]` explicitly for unrestricted access.
 
 If `AUTH_CONFIG` does not exist, a single role can be configured through environment variables:
 
@@ -352,14 +353,14 @@ If `AUTH_CONFIG` does not exist, a single role can be configured through environ
 - `CONTROL_AUTH_USER`
 - `CONTROL_AUTH_PASSWORD`
 - `CONTROL_API_KEY`
-- `CONTROL_AUTH_ROUTES` (default `*`)
+- `CONTROL_AUTH_ROUTES` (comma-separated `METHOD /path` entries or `*`; unset/empty denies all routes)
 
 Authentication rules:
 
 - If `AUTH_CONFIG` is missing and `CONTROL_AUTH_TYPE` is unset, every request returns `500` JSON `Authentication configuration missing`.
 - Invalid TOML, empty `roles`, missing credentials or unknown auth types return `500` JSON `Authentication configuration invalid` and log a clear error.
 - The config file is re-read on each request, so replacing it with an invalid file never opens access.
-- Failures return `401` JSON with `WWW-Authenticate: Basic realm="ExpressVPN"` when a basic auth role matches the requested route, `403` JSON when no configured role permits the route, and `500` JSON for missing/invalid auth configuration.
+- Failures return `401` JSON with `WWW-Authenticate: Basic realm="ExpressVPN"` when a basic auth role matches the requested route, `403` JSON when no configured role permits the route (including roles with omitted or empty `routes`), and `500` JSON for missing/invalid auth configuration.
 - API keys are accepted via `X-API-Key` or `Authorization: Bearer <key>`.
 
 Example requests:
@@ -504,7 +505,7 @@ The control API fails closed when `CONTROL_SERVER=on` but no auth config exists.
 
 ### Control API returns `403` for an unknown path or wrong method
 
-Authorization runs before dispatch. If your role uses a route allowlist that does not include the requested `METHOD /path`, the server returns `403` without revealing whether the route exists. Add the entry to the role's `routes`, use `"*"`, or test with a role that permits the route.
+Authorization runs before dispatch. If your role has omitted/empty `routes` or uses a route allowlist that does not include the requested `METHOD /path`, the server returns `403` without revealing whether the route exists. Add the entry to the role's `routes`, use `"*"` explicitly, or test with a role that permits the route.
 
 ### `/v1/status` shows `ip: "Unknown"` while connected
 

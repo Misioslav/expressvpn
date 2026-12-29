@@ -226,24 +226,29 @@ load_auth_config() {
                 ;;
         esac
 
-        local routes_input="${CONTROL_AUTH_ROUTES:-*}"
+        local role_name="${CONTROL_AUTH_NAME:-env-role}"
+        local routes_input="${CONTROL_AUTH_ROUTES:-}"
         local formatted_routes=""
-        IFS=',' read -ra route_parts <<< "$routes_input"
-        if (( ${#route_parts[@]} == 0 )); then
-            route_parts=('*')
-        fi
-        for route in "${route_parts[@]}"; do
-            route="${route#${route%%[![:space:]]*}}"
-            route="${route%${route##*[![:space:]]}}"
-            [[ -z "$route" ]] && continue
-            if [[ -n "$formatted_routes" ]]; then
-                formatted_routes+=$'\n'
+        if [[ -n "$routes_input" ]]; then
+            local -a route_parts=()
+            IFS=',' read -ra route_parts <<< "$routes_input"
+            if (( ${#route_parts[@]} > 0 )); then
+                for route in "${route_parts[@]}"; do
+                    route="${route#${route%%[![:space:]]*}}"
+                    route="${route%${route##*[![:space:]]}}"
+                    [[ -z "$route" ]] && continue
+                    if [[ -n "$formatted_routes" ]]; then
+                        formatted_routes+=$'\n'
+                    fi
+                    formatted_routes+="$route"
+                done
             fi
-            formatted_routes+="$route"
-        done
-        [[ -z "$formatted_routes" ]] && formatted_routes="*"
+        fi
+        if [[ -z "$formatted_routes" ]]; then
+            log "Env role ${role_name} has no routes configured; denying all routes (set CONTROL_AUTH_ROUTES=\"*\" for unrestricted access)"
+        fi
 
-        ROLE_NAMES+=("${CONTROL_AUTH_NAME:-env-role}")
+        ROLE_NAMES+=("$role_name")
         ROLE_AUTH_TYPES+=("$env_auth")
         ROLE_USERS+=("$env_user")
         ROLE_PASSWORDS+=("$env_pass")
@@ -324,6 +329,12 @@ for index, role in enumerate(roles, start=1):
         routes = []
     if not isinstance(routes, list) or any(not isinstance(route, str) for route in routes):
         fail(f"role {label}: routes must be a list of strings")
+    if not any(route.strip() for route in routes):
+        print(
+            f"[control-server] Role {label} has no routes configured; denying all routes "
+            '(set routes = ["*"] for unrestricted access)',
+            file=sys.stderr,
+        )
 
     for field in (name, auth, username, password, api_key, *routes):
         if any(ch in field for ch in ("\x1e", "\x1f", "\n", "\r")):
@@ -366,7 +377,7 @@ role_allows_route() {
     local route="$2"
 
     if [[ -z "${ROLE_ROUTES[idx]}" ]]; then
-        return 0
+        return 1
     fi
 
     while IFS= read -r allowed || [[ -n "$allowed" ]]; do
