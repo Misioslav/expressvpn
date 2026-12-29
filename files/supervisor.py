@@ -744,14 +744,17 @@ class ExpressVPNRuntime:
             log(f"Timed out waiting for VPN connection after {timeout:.2f}s.")
         return connected
 
-    def apply_network_lock(self) -> None:
+    def apply_network_lock(self, *, strict: bool = True) -> bool:
         proc = _run_cmd(["bash", f"{EXPRESSVPN_DIR}/uname.sh"], timeout=10.0)
         output = _combined_output(proc)
         if output:
             print(output, flush=True)
         if proc.returncode != 0:
             log(f"Network Lock script exited with code {proc.returncode}.")
-            raise SystemExit(1)
+            if strict:
+                raise SystemExit(1)
+            return False
+        return True
 
     def apply_lan_routes(self) -> None:
         if os.environ.get("ALLOW_LAN", "true") != "true":
@@ -798,50 +801,71 @@ class ExpressVPNRuntime:
             log("iptables not available; skipping DNS whitelist.")
             return
 
-        chain_ready = False
-        for _ in range(10):
-            if _run_cmd(["iptables", "-S", DNS_CHAIN_NAME], timeout=5.0).returncode == 0:
-                chain_ready = True
-                break
-            if self.stop_event.wait(1.0):
+        try:
+            chain_ready = False
+            for _ in range(10):
+                if _run_cmd(["iptables", "-S", DNS_CHAIN_NAME], timeout=5.0).returncode == 0:
+                    chain_ready = True
+                    break
+                if self.stop_event.wait(1.0):
+                    return
+
+            if not chain_ready:
+                if _run_cmd(["iptables", "-N", DNS_CHAIN_NAME], timeout=5.0).returncode == 0:
+                    log(f"Created DNS whitelist chain {DNS_CHAIN_NAME} (network lock not ready yet).")
+                if _run_cmd(["iptables", "-S", DNS_CHAIN_NAME], timeout=5.0).returncode == 0:
+                    chain_ready = True
+
+            if not chain_ready:
+                log(f"DNS whitelist chain {DNS_CHAIN_NAME} not available; skipping DNS whitelist.")
                 return
 
-        if not chain_ready:
-            if _run_cmd(["iptables", "-N", DNS_CHAIN_NAME], timeout=5.0).returncode == 0:
-                log(f"Created DNS whitelist chain {DNS_CHAIN_NAME} (network lock not ready yet).")
-            if _run_cmd(["iptables", "-S", DNS_CHAIN_NAME], timeout=5.0).returncode == 0:
-                chain_ready = True
+            if _run_cmd(["iptables", "-C", "OUTPUT", "-j", DNS_CHAIN_NAME], timeout=5.0).returncode != 0:
+                if _run_cmd(["iptables", "-I", "OUTPUT", "1", "-j", DNS_CHAIN_NAME], timeout=5.0).returncode != 0:
+                    log(f"Failed to attach DNS whitelist chain {DNS_CHAIN_NAME} to OUTPUT.")
 
-        if not chain_ready:
-            log(f"DNS whitelist chain {DNS_CHAIN_NAME} not available; skipping DNS whitelist.")
-            return
+            for addr in re.split(r"[\s,]+", dns_list.strip()):
+                if not addr:
+                    continue
+                for proto in ("udp", "tcp"):
+                    rule = [
+                        DNS_CHAIN_NAME,
+                        "-d",
+                        f"{addr}/32",
+                        "-p",
+                        proto,
+                        "-m",
+                        proto,
+                        "--dport",
+                        "53",
+                        "-j",
+                        "ACCEPT",
+                    ]
+                    exists = _run_cmd(["iptables", "-C", *rule], timeout=5.0)
+                    if exists.returncode == 0:
+                        continue
+                    appended = _run_cmd(["iptables", "-A", *rule], timeout=5.0)
+                    if appended.returncode == 0:
+                        log(f"Allowing DNS server traffic in iptables ({proto}): {addr}")
+                    else:
+                        log(f"Failed to add DNS whitelist rule ({proto}) for {addr}")
+        except (OSError, subprocess.SubprocessError) as exc:
+            log(f"Unable to apply DNS whitelist rules: {exc}")
 
-        if _run_cmd(["iptables", "-C", "OUTPUT", "-j", DNS_CHAIN_NAME], timeout=5.0).returncode != 0:
-            if _run_cmd(["iptables", "-I", "OUTPUT", "1", "-j", DNS_CHAIN_NAME], timeout=5.0).returncode != 0:
-                log(f"Failed to attach DNS whitelist chain {DNS_CHAIN_NAME} to OUTPUT.")
+    def apply_network_rules_after_connect(self, *, strict_lock: bool = False) -> None:
+        """Apply configured Network Lock, LAN routes and DNS whitelist rules.
 
-        for addr in re.split(r"[\s,]+", dns_list.strip()):
-            if not addr:
-                continue
-            _run_cmd(
-                [
-                    "iptables",
-                    "-A",
-                    DNS_CHAIN_NAME,
-                    "-d",
-                    f"{addr}/32",
-                    "-p",
-                    "udp",
-                    "-m",
-                    "udp",
-                    "--dport",
-                    "53",
-                    "-j",
-                    "ACCEPT",
-                ],
-                timeout=5.0,
-            )
-            log(f"Allowing DNS server traffic in iptables: {addr}")
+        Called after every confirmed connection (initial startup and reconnect).
+        Network Lock is only enabled when NETWORK=on; LAN routes and DNS rules are
+        idempotent so reapplication after reconnect does not duplicate rules.
+        """
+        if os.environ.get("NETWORK", "on") == "on":
+            if not self.apply_network_lock(strict=strict_lock):
+                log("Unable to apply Network Lock after connect.")
+        else:
+            log("NETWORK=off; skipping Network Lock.")
+        self.apply_lan_routes()
+        self.apply_dns_whitelist()
 
     def allow_inbound_port(self, port: str) -> None:
         if shutil.which("iptables") is None:
@@ -889,10 +913,9 @@ class ExpressVPNRuntime:
             self.write_health_status(force_unhealthy=True)
             raise SystemExit(1)
 
-        self.apply_network_lock()
         if _run_cmd(["expressvpnctl", "set", "autoconnect", "true"], timeout=10.0).returncode != 0:
             log("Unable to set autoconnect to true")
-        self.apply_lan_routes()
+        self.apply_network_rules_after_connect(strict_lock=True)
 
         self.desired_connected = True
         self.target = resolved
@@ -1200,6 +1223,8 @@ class ExpressVPNRuntime:
         log(f"VPN down (missing tun0 or not connected). Attempting reconnect to {self.target}...")
         rc, _ = self.connect_region(self.target)
         if rc == 0 and self.wait_for_connection():
+            log("Re-applying network rules after reconnect.")
+            self.apply_network_rules_after_connect(strict_lock=False)
             self.vpn_failure_count = 0
             self.clear_failure_flag()
             return
@@ -1308,7 +1333,6 @@ def main(argv: list[str] | None = None) -> int:
             log(f"Received {sig_name} during startup; shutting down cleanly.")
             runtime.cleanup(remove_flags=True)
             return 0
-        runtime.apply_dns_whitelist()
         runtime.start_socks_proxy()
         runtime.start_control_server()
 

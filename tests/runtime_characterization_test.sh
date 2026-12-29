@@ -173,6 +173,7 @@ EOF
 cat >"$tmp/bin/iptables" <<'EOF'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >> "${FAKE_IPTABLES_LOG:?}"
+rules_file="${FAKE_IPTABLES_CHAIN_FILE:?}.rules"
 if [[ "${1:-}" == "-S" && "${2:-}" == "xvpn_dns_ip_exceptions" ]]; then
   if [[ -f "${FAKE_IPTABLES_CHAIN_FILE:?}" ]]; then
     exit 0
@@ -181,6 +182,21 @@ if [[ "${1:-}" == "-S" && "${2:-}" == "xvpn_dns_ip_exceptions" ]]; then
 fi
 if [[ "${1:-}" == "-N" && "${2:-}" == "xvpn_dns_ip_exceptions" ]]; then
   touch "${FAKE_IPTABLES_CHAIN_FILE:?}"
+  : >"$rules_file"
+  exit 0
+fi
+if [[ "${1:-}" == "-C" && "${2:-}" == "xvpn_dns_ip_exceptions" ]]; then
+  chain="$2"
+  shift 2
+  if [[ -f "$rules_file" ]] && grep -Fxq -- "$chain $*" "$rules_file"; then
+    exit 0
+  fi
+  exit 1
+fi
+if [[ "${1:-}" == "-A" && "${2:-}" == "xvpn_dns_ip_exceptions" ]]; then
+  chain="$2"
+  shift 2
+  printf '%s %s\n' "$chain" "$*" >> "$rules_file"
   exit 0
 fi
 if [[ "${1:-}" == "-C" && "${2:-}" == "OUTPUT" ]]; then
@@ -499,7 +515,7 @@ reset_logs() {
   : >"$FAKE_BUSYBOX_LOG"
   : >"$FAKE_SOCAT_LOG"
   : >"$tmp/logs/local_http.jsonl"
-  rm -f "$FAKE_IPTABLES_CHAIN_FILE" "$FAKE_IPTABLES_ATTACHED_FILE"
+  rm -f "$FAKE_IPTABLES_CHAIN_FILE" "${FAKE_IPTABLES_CHAIN_FILE}.rules" "$FAKE_IPTABLES_ATTACHED_FILE"
   rm -f "$tmp/tmp/expressvpn/reconnect-failure.flag"
   rm -f "$tmp/tmp/expressvpn-metrics.state"
   rmdir "$tmp/tmp/expressvpn-metrics.lock" 2>/dev/null || true
@@ -721,15 +737,22 @@ else
   fail_case "initial connect timeout fails startup, suppresses Network Lock, and flags unhealthy" "rc=$rc"
 fi
 
-# F-10(e): DNS whitelist should allow both UDP/53 and TCP/53.
-check_f10_dns_whitelist_tcp() {
-  reset_logs
-  CODE="test-code" WHITELIST_DNS="1.1.1.1" bash "$tmp/expressvpn/start.sh" true >"$tmp/f10e.out" 2>&1
-  grep -Fq -- "-p tcp" "$FAKE_IPTABLES_LOG" && grep -Fq -- "--dport 53" "$FAKE_IPTABLES_LOG"
-}
-expect_defect "F-10" "DNS whitelist allows TCP/53 in addition to UDP/53" \
-  "apply_dns_whitelist only appends -p udp -m udp --dport 53 -j ACCEPT" \
-  check_f10_dns_whitelist_tcp
+# F-10(e) fixed in E02 2.2: DNS whitelist allows both UDP/53 and TCP/53 idempotently.
+reset_logs
+set +e
+CODE="test-code" WHITELIST_DNS="1.1.1.1" bash "$tmp/expressvpn/start.sh" true >"$tmp/f10e.out" 2>&1
+rc=$?
+set -e
+rules_file="${FAKE_IPTABLES_CHAIN_FILE}.rules"
+if [[ "$rc" -eq 0 ]] \
+  && grep -Fxq -- "xvpn_dns_ip_exceptions -d 1.1.1.1/32 -p udp -m udp --dport 53 -j ACCEPT" "$rules_file" \
+  && grep -Fxq -- "xvpn_dns_ip_exceptions -d 1.1.1.1/32 -p tcp -m tcp --dport 53 -j ACCEPT" "$rules_file" \
+  && [[ "$(grep -Fc -- "-p udp -m udp --dport 53" "$rules_file")" -eq 1 ]] \
+  && [[ "$(grep -Fc -- "-p tcp -m tcp --dport 53" "$rules_file")" -eq 1 ]]; then
+  pass_case "DNS whitelist allows TCP/53 in addition to UDP/53 without duplicates"
+else
+  fail_case "DNS whitelist allows TCP/53 in addition to UDP/53 without duplicates" "rc=$rc rules=$(cat "$rules_file" 2>/dev/null)"
+fi
 
 # Preserved supervision loop: reconnect attempts write failure flag after threshold, then clear on recovery.
 reset_logs
@@ -788,24 +811,42 @@ else
   fail_case "supervise_connection_loop failure flag lifecycle" "rc=$rc"
 fi
 
-# F-10(c): Reconnect path should re-apply LAN_CIDR routes.
-check_f10_reconnect_applies_lan_routes() {
-  reset_logs
-  printf 'Connected\n' > "$tmp/ctl_state"
-  mkdir -p "$tmp/sys/class/net/tun0"
-  CODE="test-code" ALLOW_LAN="true" LAN_CIDR="192.168.55.0/24" \
-    FAKE_CTL_STATE_FILE="$tmp/ctl_state" CONNECTION_CHECK_INTERVAL=1 \
-    bash "$tmp/expressvpn/start.sh" bash -c '
-      : > "'"$FAKE_IP_LOG"'"
-      printf "Disconnected\n" > "'"$tmp/ctl_state"'"
-      sleep 1.4
-      printf "Connected\n" > "'"$tmp/ctl_state"'"
-    ' >"$tmp/f10c.out" 2>&1
-  grep -Fq "route replace 192.168.55.0/24" "$FAKE_IP_LOG"
-}
-expect_defect "F-10" "supervision reconnect re-applies LAN_CIDR routes" \
-  "supervise_connection_loop reconnects without calling apply_lan_routes" \
-  check_f10_reconnect_applies_lan_routes
+# F-10(c) fixed in E02 2.2: reconnect re-applies LAN_CIDR routes and DNS whitelist rules.
+reset_logs
+printf 'Connected\n' > "$tmp/ctl_state"
+mkdir -p "$tmp/sys/class/net/tun0"
+set +e
+CODE="test-code" ALLOW_LAN="true" LAN_CIDR="192.168.55.0/24" WHITELIST_DNS="1.1.1.1" \
+  FAKE_CTL_STATE_FILE="$tmp/ctl_state" CONNECTION_CHECK_INTERVAL=0.2 CONNECT_TIMEOUT=2.0 CONNECT_POLL_INTERVAL=0.05 \
+  bash "$tmp/expressvpn/start.sh" bash -c '
+    : > "'"$FAKE_IP_LOG"'"
+    : > "'"$FAKE_IPTABLES_LOG"'"
+    : > "'"$FAKE_CTL_LOG"'"
+    printf "Disconnected\n" > "'"$tmp/ctl_state"'"
+    for _ in $(seq 1 50); do
+      grep -Fq "connect smart" "'"$FAKE_CTL_LOG"'" && break
+      sleep 0.05
+    done
+    printf "Connected\n" > "'"$tmp/ctl_state"'"
+    for _ in $(seq 1 60); do
+      grep -Fq "route replace 192.168.55.0/24" "'"$FAKE_IP_LOG"'" && exit 0
+      sleep 0.05
+    done
+    exit 13
+  ' >"$tmp/f10c.out" 2>&1
+rc=$?
+set -e
+rules_file="${FAKE_IPTABLES_CHAIN_FILE}.rules"
+if [[ "$rc" -eq 0 ]] \
+  && grep -Fq "route replace 192.168.55.0/24 via 172.17.0.1 dev eth0" "$FAKE_IP_LOG" \
+  && grep -Fq -- "-C xvpn_dns_ip_exceptions -d 1.1.1.1/32 -p udp -m udp --dport 53 -j ACCEPT" "$FAKE_IPTABLES_LOG" \
+  && grep -Fq -- "-C xvpn_dns_ip_exceptions -d 1.1.1.1/32 -p tcp -m tcp --dport 53 -j ACCEPT" "$FAKE_IPTABLES_LOG" \
+  && [[ "$(grep -Fc -- "-p udp -m udp --dport 53" "$rules_file")" -eq 1 ]] \
+  && [[ "$(grep -Fc -- "-p tcp -m tcp --dport 53" "$rules_file")" -eq 1 ]]; then
+  pass_case "supervision reconnect re-applies LAN_CIDR routes and DNS whitelist without duplicates"
+else
+  fail_case "supervision reconnect re-applies LAN_CIDR routes and DNS whitelist without duplicates" "rc=$rc ip=$(cat "$FAKE_IP_LOG")"
+fi
 
 # ==============================================================================
 # Group C: Control Server API (files/control-server.sh)
