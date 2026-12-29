@@ -50,8 +50,14 @@ main() {
         exit 0
     fi
 
+    local -a curl_args=(-fsSL --max-time 10)
+    if [[ -n ${BEARER:-} ]]; then
+        curl_args+=(-H "Authorization: Bearer ${BEARER}")
+    fi
+    curl_args+=("https://ipinfo.io")
+
     local express_ip
-    if ! express_ip=$(curl -fsSL --max-time 10 -H "Authorization: Bearer ${BEARER:-}" "https://ipinfo.io" | jq -r '.ip'); then
+    if ! express_ip=$(curl "${curl_args[@]}" | jq -r '.ip'); then
         notify_healthcheck "/fail" || true
         exit 1
     fi

@@ -1242,16 +1242,34 @@ else
   fail_case "healthcheck.sh DDNS healthy path" "rc=$rc"
 fi
 
-# F-08: When BEARER is unset/empty, healthcheck.sh should omit Authorization: Bearer header.
-check_f08_no_empty_bearer_header() {
-  reset_logs
-  env -u DDNS -u BEARER IP="203.0.113.10" LOCAL_IPINFO_IP="198.51.100.42" \
-    bash "$tmp/expressvpn/healthcheck.sh" >"$tmp/f08.out" 2>&1
-  ! grep -Fq 'Authorization: Bearer ' "$FAKE_CURL_LOG"
-}
-expect_defect "F-08" "healthcheck.sh omits Authorization header when BEARER is unset" \
-  "healthcheck.sh always passes -H 'Authorization: Bearer ' to curl when BEARER is empty" \
-  check_f08_no_empty_bearer_header
+# F-08: When BEARER is unset/empty, healthcheck.sh omits Authorization header.
+reset_logs
+set +e
+env -u DDNS -u BEARER IP="203.0.113.10" LOCAL_IPINFO_IP="198.51.100.42" \
+  bash "$tmp/expressvpn/healthcheck.sh" >"$tmp/f08_unset.out" 2>&1
+rc_unset=$?
+set -e
+if [[ "$rc_unset" -eq 0 ]] \
+  && ! grep -Fq 'Authorization' "$FAKE_CURL_LOG" \
+  && grep -Fq '"authorization": null' "$tmp/logs/local_http.jsonl"; then
+  pass_case "healthcheck.sh omits Authorization header when BEARER is unset"
+else
+  fail_case "healthcheck.sh omits Authorization header when BEARER is unset" "rc=$rc_unset"
+fi
+
+reset_logs
+set +e
+env -u DDNS BEARER="" IP="203.0.113.10" LOCAL_IPINFO_IP="198.51.100.42" \
+  bash "$tmp/expressvpn/healthcheck.sh" >"$tmp/f08_empty.out" 2>&1
+rc_empty=$?
+set -e
+if [[ "$rc_empty" -eq 0 ]] \
+  && ! grep -Fq 'Authorization' "$FAKE_CURL_LOG" \
+  && grep -Fq '"authorization": null' "$tmp/logs/local_http.jsonl"; then
+  pass_case "healthcheck.sh omits Authorization header when BEARER is empty"
+else
+  fail_case "healthcheck.sh omits Authorization header when BEARER is empty" "rc=$rc_empty"
+fi
 
 # ==============================================================================
 # Summary
