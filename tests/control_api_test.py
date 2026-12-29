@@ -949,6 +949,64 @@ esac
         finally:
             td.cleanup()
 
+    def test_disconnect_persists_desired_state_before_calling_ctl(self) -> None:
+        td, sb, auth_toml = self._stage()
+        try:
+            auth = auth_headers()
+            sb["desired_state"].write_text(
+                json.dumps({"desired_connected": True, "target": "smart", "protocol": "wireguard"}) + "\n",
+                encoding="utf-8",
+            )
+            observed_file = sb["tmp"] / "desired_during_disconnect.json"
+            real_ctl = sb["bin"] / "expressvpnctl"
+            wrapped_ctl = sb["bin"] / "expressvpnctl.real"
+            real_ctl.rename(wrapped_ctl)
+            _write_exec(
+                real_ctl,
+                f"""#!/usr/bin/env bash
+if [[ "${{1:-}}" == "disconnect" ]]; then
+  cp "{sb["desired_state"]}" "{observed_file}"
+fi
+exec "{wrapped_ctl}" "$@"
+""",
+            )
+
+            status, _, data, _ = self._run(
+                sb,
+                auth_toml,
+                build_request("POST", "/v1/disconnect", headers=auth),
+            )
+            self.assertEqual(status, 200, msg=data)
+            self.assertTrue(data.get("success"))
+            self.assertTrue(observed_file.exists(), "expected expressvpnctl disconnect to run")
+            during = json.loads(observed_file.read_text(encoding="utf-8"))
+            self.assertIs(during.get("desired_connected"), False)
+            self.assertEqual(during.get("target"), "smart")
+            self.assertEqual(during.get("protocol"), "wireguard")
+
+            # On disconnect CLI failure, API still returns 502 with success=false
+            # while desired_connected=false stays persisted to avoid reconnect race.
+            observed_file.unlink()
+            sb["desired_state"].write_text(
+                json.dumps({"desired_connected": True, "target": "smart"}) + "\n",
+                encoding="utf-8",
+            )
+            status, _, data, _ = self._run(
+                sb,
+                auth_toml,
+                build_request("POST", "/v1/disconnect", headers=auth),
+                FAKE_CTL_DISCONNECT_FAIL="1",
+            )
+            self.assertEqual(status, 502, msg=data)
+            self.assertIs(data.get("success"), False)
+            self.assertTrue(data.get("message"))
+            during_fail = json.loads(observed_file.read_text(encoding="utf-8"))
+            self.assertIs(during_fail.get("desired_connected"), False)
+            after_fail = json.loads(sb["desired_state"].read_text(encoding="utf-8"))
+            self.assertIs(after_fail.get("desired_connected"), False)
+        finally:
+            td.cleanup()
+
     def test_concurrent_requests_and_desired_state_updates_are_safe(self) -> None:
         td, sb, auth_toml = self._stage()
         try:
