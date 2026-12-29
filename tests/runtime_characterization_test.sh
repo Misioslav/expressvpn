@@ -295,20 +295,50 @@ has_auth_once=0
 has_whitelist=0
 has_user=0
 has_pass=0
-for arg in "$@"; do
-  case "$arg" in
+socks_ip="0.0.0.0"
+socks_port="1080"
+while [[ $# -gt 0 ]]; do
+  case "$1" in
     -1) has_auth_once=1 ;;
-    -w) has_whitelist=1 ;;
-    -u) has_user=1 ;;
-    -P) has_pass=1 ;;
+    -w) has_whitelist=1; shift ;;
+    -u) has_user=1; shift ;;
+    -P) has_pass=1; shift ;;
+    -i) socks_ip="${2:-0.0.0.0}"; shift ;;
+    -p) socks_port="${2:-1080}"; shift ;;
   esac
+  shift
 done
 # Match upstream rofl0r/microsocks requirement: -1/-w require -u and -P.
 if [[ ($has_auth_once -eq 1 || $has_whitelist -eq 1) && ($has_user -eq 0 || $has_pass -eq 0) ]]; then
   echo "error: -1/-w options must be used together with user/pass" >&2
   exit 1
 fi
-sleep 0.2
+if [[ "${FAKE_SOCKS_NO_LISTEN:-0}" == "1" ]]; then
+  trap 'exit 0' TERM INT
+  while true; do sleep 0.1; done
+fi
+exec python3 - "$socks_ip" "$socks_port" <<'PY'
+import signal, socket, sys, time
+host = sys.argv[1]
+port = int(sys.argv[2])
+if host in ("", "0.0.0.0", "*"):
+    host = "127.0.0.1"
+elif host in ("::", "::0"):
+    host = "::1"
+family = socket.AF_INET6 if ":" in host else socket.AF_INET
+srv = socket.socket(family, socket.SOCK_STREAM)
+srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+srv.bind((host, port))
+srv.listen(16)
+signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+signal.signal(signal.SIGINT, lambda *_: sys.exit(0))
+while True:
+    try:
+        conn, _ = srv.accept()
+        conn.close()
+    except Exception:
+        time.sleep(0.05)
+PY
 EOF
 
 cat >"$tmp/bin/cloudflare-speed-cli" <<'EOF'
@@ -696,19 +726,32 @@ else
   fail_case "start.sh rejects SOCKS_USER without SOCKS_PASS" "rc=$rc"
 fi
 
-# F-02: SOCKS_AUTH_ONCE=true without credentials should fail startup or keep microsocks running.
-check_f02_socks_auth_once_no_creds() {
-  reset_logs
-  set +e
-  CODE="test-code" SOCKS="on" SOCKS_AUTH_ONCE="true" SOCKS_USER="" SOCKS_PASS="" \
-    bash "$tmp/expressvpn/start.sh" bash -c 'sleep 0.4' >"$tmp/f02.out" 2>&1
-  local rc=$?
-  set -e
-  [[ "$rc" -ne 0 ]]
-}
-expect_defect "F-02" "SOCKS_AUTH_ONCE without credentials fails startup instead of silent microsocks exit" \
-  "start.sh exits 0 while microsocks fails with '-1/-w options must be used together with user/pass'" \
-  check_f02_socks_auth_once_no_creds
+# F-02 fixed in E03 3.1: SOCKS_AUTH_ONCE/WHITELIST without credentials fail validation before launch.
+reset_logs
+set +e
+CODE="test-code" SOCKS="on" SOCKS_AUTH_ONCE="true" SOCKS_USER="" SOCKS_PASS="" \
+  bash "$tmp/expressvpn/start.sh" bash -c 'sleep 0.4' >"$tmp/f02.out" 2>&1
+rc=$?
+set -e
+if [[ "$rc" -ne 0 ]] \
+  && grep -Fq "SOCKS_AUTH_ONCE requires both SOCKS_USER and SOCKS_PASS" "$tmp/f02.out" \
+  && [[ ! -s "$FAKE_MICROSOCKS_LOG" ]]; then
+  pass_case "SOCKS_AUTH_ONCE without credentials fails validation before microsocks launch"
+else
+  fail_case "SOCKS_AUTH_ONCE without credentials fails validation before microsocks launch" "rc=$rc"
+fi
+set +e
+CODE="test-code" SOCKS="on" SOCKS_WHITELIST="127.0.0.1" SOCKS_USER="" SOCKS_PASS="" \
+  bash "$tmp/expressvpn/start.sh" bash -c 'sleep 0.4' >"$tmp/f02w.out" 2>&1
+rc=$?
+set -e
+if [[ "$rc" -ne 0 ]] \
+  && grep -Fq "SOCKS_WHITELIST requires both SOCKS_USER and SOCKS_PASS" "$tmp/f02w.out" \
+  && [[ ! -s "$FAKE_MICROSOCKS_LOG" ]]; then
+  pass_case "SOCKS_WHITELIST without credentials fails validation before microsocks launch"
+else
+  fail_case "SOCKS_WHITELIST without credentials fails validation before microsocks launch" "rc=$rc"
+fi
 
 # F-03: SOCKS with user/pass should pass -0 to scrub credentials from argv.
 check_f03_socks_argv_scrub() {

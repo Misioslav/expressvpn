@@ -14,6 +14,7 @@ import re
 import shlex
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -248,6 +249,22 @@ def _close_process_log(fh: Any) -> None:
             pass
 
 
+def _socks_probe_address(bind_ip: str) -> str:
+    if bind_ip in ("", "0.0.0.0", "*"):
+        return "127.0.0.1"
+    if bind_ip in ("::", "::0"):
+        return "::1"
+    return bind_ip
+
+
+def _tcp_listening(host: str, port: int, timeout: float = 0.2) -> bool:
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except (OSError, ValueError):
+        return False
+
+
 @dataclass
 class ManagedService:
     name: str
@@ -265,6 +282,10 @@ class ManagedService:
     last_exit_code: int | None = None
     last_error: str | None = None
     stopped: bool = False
+    health_probe: Callable[[], bool] | None = None
+    health_probe_interval: float = 5.0
+    health_probe_ok: bool = True
+    _next_health_probe_at: float = 0.0
 
     def is_running(self) -> bool:
         return self.proc is not None and self.proc.poll() is None
@@ -275,6 +296,8 @@ class ManagedService:
         if self.consecutive_failures >= self.failure_threshold:
             return False
         if self.proc is not None and self.proc.poll() is not None:
+            return False
+        if self.health_probe is not None and not self.health_probe_ok:
             return False
         return self.proc is not None or self.last_error is None
 
@@ -303,6 +326,8 @@ class ManagedService:
         self.log_fh = log_fh
         self.started_at = time.monotonic()
         self.next_restart_at = 0.0
+        self.health_probe_ok = True
+        self._next_health_probe_at = self.started_at + self.health_probe_interval
         if is_restart:
             self.restarts += 1
             log(f"Restarted service {self.name} (PID {proc.pid}, restart #{self.restarts}).")
@@ -323,6 +348,35 @@ class ManagedService:
                 if self.started_at is not None and (now - self.started_at) >= self.stable_uptime:
                     self.consecutive_failures = 0
                     self.last_error = None
+                if self.health_probe is not None and now >= self._next_health_probe_at:
+                    self._next_health_probe_at = now + self.health_probe_interval
+                    try:
+                        probe_ok = bool(self.health_probe())
+                    except Exception:
+                        probe_ok = False
+                    self.health_probe_ok = probe_ok
+                    if probe_ok:
+                        return
+                    self.consecutive_failures += 1
+                    self.last_error = "health probe failed"
+                    _terminate_process(self.proc, timeout=1.0)
+                    self.last_exit_code = self.proc.returncode
+                    self.proc = None
+                    self.started_at = None
+                    _close_process_log(self.log_fh)
+                    self.log_fh = None
+                    delay = self._next_backoff_delay()
+                    self.next_restart_at = now + delay
+                    log(
+                        f"Service {self.name} health probe failed "
+                        f"(failures={self.consecutive_failures}); restarting in {delay}s."
+                    )
+                    if self.consecutive_failures >= self.failure_threshold:
+                        log(
+                            f"Service {self.name} exceeded failure threshold "
+                            f"({self.failure_threshold}); marking unhealthy."
+                        )
+                    return
                 return
             self.last_exit_code = rc
             self.last_error = f"exited with code {rc}"
@@ -1056,7 +1110,6 @@ class ExpressVPNRuntime:
         if os.environ.get("SOCKS", "off") != "on":
             return
         # Normalise legacy "NONE" sentinel values used in older configs.
-        # Note: -1/-w credential validation and -0 argv scrubbing belong to E03.
         socks_user = os.environ.get("SOCKS_USER", "")
         socks_pass = os.environ.get("SOCKS_PASS", "")
         if socks_user.lower() == "none":
@@ -1067,30 +1120,72 @@ class ExpressVPNRuntime:
             log("Error: Both SOCKS_USER and SOCKS_PASS must be set, or neither.")
             raise SystemExit(1)
 
+        auth_once = os.environ.get("SOCKS_AUTH_ONCE", "false") == "true"
+        whitelist = os.environ.get("SOCKS_WHITELIST", "")
+        has_credentials = bool(socks_user and socks_pass)
+        if auth_once and not has_credentials:
+            log("Error: SOCKS_AUTH_ONCE requires both SOCKS_USER and SOCKS_PASS.")
+            raise SystemExit(1)
+        if whitelist and not has_credentials:
+            log("Error: SOCKS_WHITELIST requires both SOCKS_USER and SOCKS_PASS.")
+            raise SystemExit(1)
+
         args: list[str] = ["microsocks"]
         if os.environ.get("SOCKS_LOGS", "true") == "false":
             args.append("-q")
-        if os.environ.get("SOCKS_AUTH_ONCE", "false") == "true":
+        if auth_once:
             args.append("-1")
-        whitelist = os.environ.get("SOCKS_WHITELIST", "")
         if whitelist:
             args.extend(["-w", whitelist])
         if socks_user:
             args.extend(["-u", socks_user, "-P", socks_pass])
         socks_ip = os.environ.get("SOCKS_IP", "0.0.0.0") or "0.0.0.0"
         socks_port = os.environ.get("SOCKS_PORT", "1080") or "1080"
-        args.extend(["-i", socks_ip, "-p", socks_port])
+        try:
+            port_num = int(socks_port)
+            if not 1 <= port_num <= 65535:
+                raise ValueError
+        except ValueError:
+            log(f"Error: Invalid SOCKS_PORT value: {socks_port}")
+            raise SystemExit(1)
+        args.extend(["-i", socks_ip, "-p", str(port_num)])
 
         log(f"Starting microsocks on {socks_ip}:{socks_port}")
+        probe_host = _socks_probe_address(socks_ip)
+        health_interval = _parse_float_env("SOCKS_HEALTH_CHECK_INTERVAL", 5.0, minimum=0.1)
         service = ManagedService(
             name="socks",
             launcher=lambda: self._spawn_logged(args),
             backoff_schedule=self._backoff_schedule,
             failure_threshold=max(1, self._service_failure_threshold),
             stable_uptime=self._stable_uptime,
+            health_probe=lambda: _tcp_listening(probe_host, port_num),
+            health_probe_interval=health_interval,
         )
-        service.start()
+        started = service.start()
         self.services.append(service)
+        if not started:
+            return
+
+        timeout = _parse_float_env("SOCKS_START_TIMEOUT", 3.0, minimum=0.05)
+        deadline = time.monotonic() + timeout
+        listening = False
+        while time.monotonic() < deadline and not self.stop_event.is_set():
+            if _tcp_listening(probe_host, port_num):
+                listening = True
+                break
+            if not service.is_running():
+                break
+            time.sleep(0.05)
+        if listening:
+            log(f"SOCKS proxy is listening on {socks_ip}:{socks_port}")
+        elif service.is_running() and not self.stop_event.is_set():
+            log(
+                f"SOCKS proxy failed to listen on {socks_ip}:{socks_port}; "
+                "terminating for supervised restart."
+            )
+            if service.proc is not None:
+                _terminate_process(service.proc, timeout=1.0)
 
     def start_control_server(self) -> None:
         if os.environ.get("CONTROL_SERVER", "off") != "on":

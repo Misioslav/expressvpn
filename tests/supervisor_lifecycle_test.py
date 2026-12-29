@@ -12,6 +12,7 @@ import json
 import os
 import re
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -222,12 +223,53 @@ if [[ -n "$count_file" ]]; then
 fi
 pid_file="${FAKE_SOCKS_PID_FILE:-}"
 [[ -n "$pid_file" ]] && printf '%s\\n' "$$" > "$pid_file"
+socks_ip="0.0.0.0"
+socks_port="1080"
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -i) socks_ip="${2:-0.0.0.0}"; shift ;;
+    -p) socks_port="${2:-1080}"; shift ;;
+    -u|-P|-w) shift ;;
+  esac
+  shift
+done
 if [[ -n "${FAKE_SOCKS_FAIL_UNTIL:-}" && -n "$count_file" && "$count" -le "${FAKE_SOCKS_FAIL_UNTIL}" ]]; then
   echo "simulated microsocks crash #$count" >&2
   exit 17
 fi
-trap 'exit 0' TERM INT
-while true; do sleep 0.1; done
+if [[ "${FAKE_SOCKS_NO_LISTEN:-0}" == "1" ]]; then
+  trap 'exit 0' TERM INT
+  while true; do sleep 0.1; done
+fi
+exec python3 - "$socks_ip" "$socks_port" "${FAKE_SOCKS_BIND_FAIL:-0}" <<'PY'
+import errno, signal, socket, sys, time
+host = sys.argv[1]
+port = int(sys.argv[2])
+if host in ("", "0.0.0.0", "*"):
+    host = "127.0.0.1"
+elif host in ("::", "::0"):
+    host = "::1"
+family = socket.AF_INET6 if ":" in host else socket.AF_INET
+srv = socket.socket(family, socket.SOCK_STREAM)
+srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+if sys.argv[3] == "1":
+    # Occupy the requested port briefly, then exit non-zero like a bind failure.
+    blocker = socket.socket(family, socket.SOCK_STREAM)
+    blocker.bind((host, port))
+    blocker.listen(1)
+    print(f"bind: address already in use {host}:{port}", file=sys.stderr)
+    sys.exit(errno.EADDRINUSE)
+srv.bind((host, port))
+srv.listen(16)
+signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+signal.signal(signal.SIGINT, lambda *_: sys.exit(0))
+while True:
+    try:
+        conn, _ = srv.accept()
+        conn.close()
+    except Exception:
+        time.sleep(0.05)
+PY
 """,
     )
 
@@ -429,6 +471,116 @@ class SupervisorLifecycleTests(unittest.TestCase):
             self.assertIn("Service socks exited unexpectedly (code 17", out)
             self.assertIn("Restarted service socks", out)
             self.assertNotIn("super-secret-socks-pw", out + err)
+
+    def test_socks_valid_config_starts_and_confirms_listening(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="evpn-life-") as td:
+            sb = stage_sandbox(Path(td))
+            sb["tun_dir"].mkdir(parents=True, exist_ok=True)
+            env = base_env(
+                sb,
+                SOCKS="on",
+                SOCKS_IP="127.0.0.1",
+                SOCKS_PORT="19871",
+                SOCKS_USER="alice",
+                SOCKS_PASS="super-secret-socks-pw",
+                SOCKS_START_TIMEOUT="2.0",
+            )
+            proc = subprocess.Popen(
+                ["bash", str(sb["expressvpn"] / "start.sh")],
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            try:
+                self.assertTrue(
+                    wait_until(
+                        lambda: sb["health_file"].exists()
+                        and json.loads(sb["health_file"].read_text())["services"]["socks"]["running"],
+                        timeout=5.0,
+                    )
+                )
+                with socket.create_connection(("127.0.0.1", 19871), timeout=1.0):
+                    pass
+            finally:
+                proc.send_signal(signal.SIGTERM)
+                out, err = proc.communicate(timeout=5)
+            self.assertEqual(proc.returncode, 0, msg=out + err)
+            self.assertIn("SOCKS proxy is listening on 127.0.0.1:19871", out)
+            self.assertIn("Starting microsocks on 127.0.0.1:19871", out)
+
+    def test_socks_invalid_auth_combinations_fail_before_launch(self) -> None:
+        cases = [
+            ("auth_once", {"SOCKS_AUTH_ONCE": "true"}, "SOCKS_AUTH_ONCE requires both SOCKS_USER and SOCKS_PASS"),
+            (
+                "whitelist",
+                {"SOCKS_WHITELIST": "127.0.0.1"},
+                "SOCKS_WHITELIST requires both SOCKS_USER and SOCKS_PASS",
+            ),
+        ]
+        for label, extra, expected in cases:
+            with self.subTest(label=label):
+                with tempfile.TemporaryDirectory(prefix="evpn-life-") as td:
+                    sb = stage_sandbox(Path(td))
+                    sb["tun_dir"].mkdir(parents=True, exist_ok=True)
+                    count_file = sb["tmp"] / "socks.count"
+                    env = base_env(
+                        sb,
+                        SOCKS="on",
+                        SOCKS_USER="",
+                        SOCKS_PASS="",
+                        SOCKS_PORT="19872",
+                        FAKE_SOCKS_COUNT_FILE=str(count_file),
+                        **extra,
+                    )
+                    result = subprocess.run(
+                        ["bash", str(sb["expressvpn"] / "start.sh"), "true"],
+                        env=env,
+                        capture_output=True,
+                        text=True,
+                        timeout=10,
+                    )
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(expected, result.stdout)
+                    self.assertFalse(count_file.exists(), "microsocks must not be launched")
+
+    def test_socks_non_listening_process_is_terminated_and_marked_unhealthy(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="evpn-life-") as td:
+            sb = stage_sandbox(Path(td))
+            sb["tun_dir"].mkdir(parents=True, exist_ok=True)
+            env = base_env(
+                sb,
+                SOCKS="on",
+                SOCKS_IP="127.0.0.1",
+                SOCKS_PORT="19873",
+                SOCKS_START_TIMEOUT="0.2",
+                SOCKS_HEALTH_CHECK_INTERVAL="0.15",
+                SERVICE_FAILURE_THRESHOLD="2",
+                FAKE_SOCKS_NO_LISTEN="1",
+            )
+            proc = subprocess.Popen(
+                ["bash", str(sb["expressvpn"] / "start.sh")],
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            try:
+                self.assertTrue(
+                    wait_until(
+                        lambda: sb["health_file"].exists()
+                        and json.loads(sb["health_file"].read_text())["services"]["socks"]["healthy"] is False,
+                        timeout=6.0,
+                    )
+                )
+                health = json.loads(sb["health_file"].read_text())
+                self.assertFalse(health["healthy"])
+                self.assertFalse(health["services"]["socks"]["healthy"])
+            finally:
+                proc.send_signal(signal.SIGTERM)
+                out, err = proc.communicate(timeout=5)
+            self.assertEqual(proc.returncode, 0, msg=out + err)
+            self.assertIn("SOCKS proxy failed to listen on 127.0.0.1:19873", out)
 
     def test_control_server_repeated_failure_marks_unhealthy(self) -> None:
         with tempfile.TemporaryDirectory(prefix="evpn-life-") as td:
