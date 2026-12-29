@@ -40,6 +40,12 @@ def pid_alive(pid: int) -> bool:
     return True
 
 
+def free_local_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
 def wait_until(predicate: Any, timeout: float = 5.0, interval: float = 0.05) -> bool:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -586,6 +592,16 @@ class SupervisorLifecycleTests(unittest.TestCase):
             self.assertEqual(proc.returncode, 0, msg=out + err)
             self.assertIn("SOCKS proxy failed to listen on 127.0.0.1:19873", out)
 
+    def test_tcp_probe_address_mapping(self) -> None:
+        self.assertEqual(supervisor._tcp_probe_address(""), "127.0.0.1")
+        self.assertEqual(supervisor._tcp_probe_address("0.0.0.0"), "127.0.0.1")
+        self.assertEqual(supervisor._tcp_probe_address("*"), "127.0.0.1")
+        self.assertEqual(supervisor._tcp_probe_address("::"), "::1")
+        self.assertEqual(supervisor._tcp_probe_address("::0"), "::1")
+        self.assertEqual(supervisor._tcp_probe_address("127.0.0.1"), "127.0.0.1")
+        self.assertEqual(supervisor._tcp_probe_address("::1"), "::1")
+        self.assertEqual(supervisor._tcp_probe_address("10.0.0.5"), "10.0.0.5")
+
     def test_control_server_repeated_failure_marks_unhealthy(self) -> None:
         with tempfile.TemporaryDirectory(prefix="evpn-life-") as td:
             sb = stage_sandbox(Path(td))
@@ -621,6 +637,185 @@ class SupervisorLifecycleTests(unittest.TestCase):
             self.assertEqual(proc.returncode, 0, msg=out + err)
             self.assertIn("Service control_server exited unexpectedly (code 23", out)
             self.assertIn("Service control_server exceeded failure threshold", out)
+
+    def test_control_server_non_listening_process_is_restarted_and_marked_unhealthy(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="evpn-life-") as td:
+            sb = stage_sandbox(Path(td))
+            sb["tun_dir"].mkdir(parents=True, exist_ok=True)
+            port = free_local_port()
+            ctrl = sb["expressvpn"] / "control-server.sh"
+            ctrl.write_text(
+                "#!/usr/bin/env bash\ntrap 'exit 0' TERM INT\nwhile true; do sleep 0.1; done\n",
+                encoding="utf-8",
+            )
+            ctrl.chmod(0o755)
+            env = base_env(
+                sb,
+                CONTROL_SERVER="on",
+                CONTROL_IP="127.0.0.1",
+                CONTROL_PORT=str(port),
+                CONTROL_HEALTH_CHECK_INTERVAL="0.15",
+                SERVICE_FAILURE_THRESHOLD="2",
+            )
+            proc = subprocess.Popen(
+                ["bash", str(sb["expressvpn"] / "start.sh")],
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            try:
+                flagged = wait_until(
+                    lambda: sb["health_file"].exists()
+                    and json.loads(sb["health_file"].read_text())["services"]["control_server"]["restarts"] >= 1
+                    and json.loads(sb["health_file"].read_text())["services"]["control_server"]["consecutive_failures"] >= 2
+                    and json.loads(sb["health_file"].read_text())["services"]["control_server"]["healthy"] is False,
+                    timeout=6.0,
+                )
+                self.assertTrue(flagged, "expected non-listening control_server to restart and be marked unhealthy")
+                health = json.loads(sb["health_file"].read_text())
+                self.assertFalse(health["healthy"])
+                self.assertFalse(health["services"]["control_server"]["healthy"])
+            finally:
+                proc.send_signal(signal.SIGTERM)
+                out, err = proc.communicate(timeout=5)
+
+            self.assertEqual(proc.returncode, 0, msg=out + err)
+            self.assertIn("Service control_server health probe failed", out)
+            self.assertIn("Service control_server exceeded failure threshold", out)
+
+    def test_control_server_healthy_listener_remains_healthy(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="evpn-life-") as td:
+            sb = stage_sandbox(Path(td))
+            sb["tun_dir"].mkdir(parents=True, exist_ok=True)
+            port = free_local_port()
+            ctrl = sb["expressvpn"] / "control-server.sh"
+            ctrl.write_text(
+                f"""#!/usr/bin/env bash
+exec python3 - {port} <<'PY'
+import signal, socket, sys, time
+port = int(sys.argv[1])
+srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+srv.bind(("127.0.0.1", port))
+srv.listen(16)
+signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+signal.signal(signal.SIGINT, lambda *_: sys.exit(0))
+while True:
+    try:
+        conn, _ = srv.accept()
+        conn.close()
+    except Exception:
+        time.sleep(0.05)
+PY
+""",
+                encoding="utf-8",
+            )
+            ctrl.chmod(0o755)
+            env = base_env(
+                sb,
+                CONTROL_SERVER="on",
+                CONTROL_IP="0.0.0.0",
+                CONTROL_PORT=str(port),
+                CONTROL_HEALTH_CHECK_INTERVAL="0.15",
+                SERVICE_FAILURE_THRESHOLD="2",
+            )
+            proc = subprocess.Popen(
+                ["bash", str(sb["expressvpn"] / "start.sh")],
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            try:
+                ready = wait_until(
+                    lambda: sb["health_file"].exists()
+                    and json.loads(sb["health_file"].read_text())["services"]["control_server"]["running"] is True,
+                    timeout=5.0,
+                )
+                self.assertTrue(ready, "expected control_server to start listening")
+                # Allow several health probe intervals to pass.
+                time.sleep(0.6)
+                health = json.loads(sb["health_file"].read_text())
+                self.assertTrue(health["healthy"])
+                self.assertTrue(health["services"]["control_server"]["healthy"])
+                self.assertTrue(health["services"]["control_server"]["running"])
+                self.assertEqual(health["services"]["control_server"]["restarts"], 0)
+                self.assertEqual(health["services"]["control_server"]["consecutive_failures"], 0)
+            finally:
+                proc.send_signal(signal.SIGTERM)
+                out, err = proc.communicate(timeout=5)
+
+            self.assertEqual(proc.returncode, 0, msg=out + err)
+            self.assertNotIn("Service control_server health probe failed", out)
+
+    def test_control_server_rapid_socat_failures_exit_and_transient_retries(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="evpn-life-") as td:
+            sb = stage_sandbox(Path(td))
+            port = free_local_port()
+            # Persistent bind failure: wrapper exits with socat error after 3 rapid attempts.
+            env = base_env(
+                sb,
+                CONTROL_IP="127.0.0.1",
+                CONTROL_PORT=str(port),
+                FAKE_SOCAT_FAIL="1",
+            )
+            res = subprocess.run(
+                ["bash", str(sb["expressvpn"] / "control-server.sh")],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(res.returncode, 1, msg=res.stdout + res.stderr)
+            self.assertEqual(len(sb["socat_log"].read_text(encoding="utf-8").splitlines()), 3)
+            self.assertIn("exiting for supervisor backoff", res.stdout + res.stderr)
+
+            # Transient single failure: wrapper retries and stays up.
+            sb["socat_log"].write_text("", encoding="utf-8")
+            count_file = sb["tmp"] / "socat.count"
+            _write_exec(
+                sb["bin"] / "socat",
+                """#!/usr/bin/env bash
+printf '%s\\n' "$*" >> "${FAKE_SOCAT_LOG:?}"
+count=0
+[[ -f "${FAKE_SOCAT_COUNT_FILE:?}" ]] && count=$(cat "${FAKE_SOCAT_COUNT_FILE}")
+count=$((count + 1))
+printf '%s' "$count" > "${FAKE_SOCAT_COUNT_FILE}"
+if (( count == 1 )); then
+  echo "transient bind error" >&2
+  exit 1
+fi
+trap 'exit 0' TERM INT
+while true; do sleep 0.1; done
+""",
+            )
+            proc = subprocess.Popen(
+                ["bash", str(sb["expressvpn"] / "control-server.sh")],
+                env=base_env(
+                    sb,
+                    CONTROL_IP="127.0.0.1",
+                    CONTROL_PORT=str(port),
+                    FAKE_SOCAT_COUNT_FILE=str(count_file),
+                ),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                start_new_session=True,
+            )
+            try:
+                retried = wait_until(
+                    lambda: count_file.exists() and int(count_file.read_text().strip()) >= 2,
+                    timeout=5.0,
+                )
+                self.assertTrue(retried, "expected control-server.sh to retry after transient socat failure")
+                self.assertIsNone(proc.poll())
+            finally:
+                try:
+                    os.killpg(proc.pid, signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
+                proc.communicate(timeout=5)
 
     def test_metrics_fallback_and_failure_marks_unhealthy(self) -> None:
         with tempfile.TemporaryDirectory(prefix="evpn-life-") as td:

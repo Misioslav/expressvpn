@@ -1034,11 +1034,31 @@ start_server() {
         listen_addr+=",bind=${CONTROL_IP}"
     fi
 
+    local rapid_failures=0
+    local max_rapid_failures=3
+    local rapid_window_secs=5
+    local start_ts elapsed rc
+
     while true; do
-        if ! socat -T30 "${listen_addr}" EXEC:"${exec_cmd}",pipes >/dev/null 2>&1; then
-            log "socat terminated with error, retrying in 1s"
-            sleep 1
+        start_ts=$SECONDS
+        if socat -T30 "${listen_addr}" EXEC:"${exec_cmd}",pipes >/dev/null 2>&1; then
+            rapid_failures=0
+            continue
+        else
+            rc=$?
         fi
+        elapsed=$((SECONDS - start_ts))
+        if (( elapsed >= rapid_window_secs )); then
+            rapid_failures=1
+        else
+            rapid_failures=$((rapid_failures + 1))
+        fi
+        if (( rapid_failures >= max_rapid_failures )); then
+            log "socat failed ${rapid_failures} times rapidly (last exit code ${rc}); exiting for supervisor backoff"
+            return "$rc"
+        fi
+        log "socat terminated with error (code ${rc}), retrying in 1s (${rapid_failures}/${max_rapid_failures})"
+        sleep 1
     done
 }
 

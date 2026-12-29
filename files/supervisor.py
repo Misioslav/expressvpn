@@ -257,7 +257,7 @@ def _close_process_log(fh: Any) -> None:
             pass
 
 
-def _socks_probe_address(bind_ip: str) -> str:
+def _tcp_probe_address(bind_ip: str) -> str:
     if bind_ip in ("", "0.0.0.0", "*"):
         return "127.0.0.1"
     if bind_ip in ("::", "::0"):
@@ -1187,7 +1187,7 @@ class ExpressVPNRuntime:
         args.extend(["-i", socks_ip, "-p", str(port_num)])
 
         log(f"Starting microsocks on {socks_ip}:{socks_port}")
-        probe_host = _socks_probe_address(socks_ip)
+        probe_host = _tcp_probe_address(socks_ip)
         health_interval = _parse_float_env("SOCKS_HEALTH_CHECK_INTERVAL", 5.0, minimum=0.1)
         service = ManagedService(
             name="socks",
@@ -1228,24 +1228,35 @@ class ExpressVPNRuntime:
             return
         ctrl_ip = os.environ.get("CONTROL_IP", "0.0.0.0") or "0.0.0.0"
         ctrl_port = os.environ.get("CONTROL_PORT", "8000") or "8000"
+        try:
+            port_num = int(ctrl_port)
+            if not 1 <= port_num <= 65535:
+                raise ValueError
+        except ValueError:
+            log(f"Error: Invalid CONTROL_PORT value: {ctrl_port}")
+            raise SystemExit(1)
         ctrl_script = f"{EXPRESSVPN_DIR}/control-server.sh"
-        log(f"Starting ExpressVPN control server on {ctrl_ip}:{ctrl_port}")
+        log(f"Starting ExpressVPN control server on {ctrl_ip}:{port_num}")
         try:
             os.chmod(ctrl_script, 0o755)
         except OSError:
             pass
         child_env = os.environ.copy()
         child_env["DESIRED_STATE_FILE"] = str(self._desired_state_file)
+        probe_host = _tcp_probe_address(ctrl_ip)
+        health_interval = _parse_float_env("CONTROL_HEALTH_CHECK_INTERVAL", 5.0, minimum=0.1)
         service = ManagedService(
             name="control_server",
             launcher=lambda: self._spawn_logged([ctrl_script], env=child_env),
             backoff_schedule=self._backoff_schedule,
             failure_threshold=max(1, self._service_failure_threshold),
             stable_uptime=self._stable_uptime,
+            health_probe=lambda: _tcp_listening(probe_host, port_num),
+            health_probe_interval=health_interval,
         )
         service.start()
         self.services.append(service)
-        self.allow_inbound_port(ctrl_port)
+        self.allow_inbound_port(str(port_num))
 
     def clear_failure_flag(self) -> None:
         if self._failure_flag.exists():
