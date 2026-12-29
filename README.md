@@ -325,9 +325,17 @@ Enable metrics with:
 - `METRICS_PROMETHEUS=on`
 - `METRICS_PORT=9797`
 - `METRICS_PATH=/metrics.cgi` (absolute and must end with `.cgi`)
+- `METRICS_VPN_IF` (optional; overrides automatic `tun0` / first `tun*` interface detection)
 
-Metrics are served on `/metrics.cgi` (or `/metrics`) at the configured port.
-If the embedded `httpd` cannot bind the port, a socat fallback server is started.
+Metrics are served at the configured `METRICS_PATH` on the configured port; the
+socat fallback server also accepts the `/metrics` alias. If the embedded `httpd`
+cannot bind the port, the socat fallback server is started.
+
+`expressvpn_vpn_interface_up` uses standard Linux sysfs signals: it is `1` when
+`operstate` is `up`, or when `operstate` is `unknown`/missing and `carrier` is
+`1` (or `flags` has `IFF_UP` and carrier is not `0`). Linux TUN devices often
+report `operstate` as `unknown` while operational; live tunnel observation is
+deferred to manual acceptance.
 
 ### Exported metrics
 
@@ -346,6 +354,8 @@ If the embedded `httpd` cannot bind the port, a socat fallback server is started
 - `expressvpn_vpn_interface_mtu_bytes{interface}`
 - `expressvpn_network_rx_bytes_total{interface}`
 - `expressvpn_network_tx_bytes_total{interface}`
+- `expressvpn_network_rx_bytes_per_second{interface}`
+- `expressvpn_network_tx_bytes_per_second{interface}`
 - `expressvpn_network_rx_packets_total{interface}`
 - `expressvpn_network_tx_packets_total{interface}`
 - `expressvpn_network_rx_errors_total{interface}`
