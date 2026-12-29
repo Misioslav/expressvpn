@@ -4,7 +4,7 @@
 - **Status:** Accepted (owner-delegated sign-off recorded 2026-12-29 in the Homelab/meta initiative plan, Meta PR #455)
 - **Repository:** `Misioslav/expressvpn` (evaluated at commit `580c4f2b4b270e6a8d4a66ed718ce22c7243c4aa`)
 - **Tracking reference:** <https://gitea.maykel.me/Homelab/meta/issues/440>
-- **Prototype:** [prototype/runtime-spike/](../../prototype/runtime-spike/)
+- **Artifacts:** Decision record only (temporary spike prototype intentionally not shipped)
 
 ## Context
 
@@ -45,23 +45,9 @@ Inspected directly inside the cached `linux/arm64` image (`399,720,444` bytes / 
 
 *Note on local workstation tooling observed during spike:* `python3`, `bash`, `sh`, `jq`, `docker`, and `gh` are installed; `go`, `cargo`, and `rustc` are not installed.
 
-## Prototype Scope and Results
+## Historical Validation Scope and Results
 
-The non-production prototype lives at [prototype/runtime-spike/runtime_spike.py](../../prototype/runtime-spike/runtime_spike.py) and uses Python 3 stdlib only (no pip dependencies, no network, no TUN device, no ExpressVPN account, dummy credentials only). It is executed with [prototype/runtime-spike/run_in_container.sh](../../prototype/runtime-spike/run_in_container.sh) using `--network none --read-only --tmpfs /tmp:rw,exec,size=32m`.
-
-### Re-run commands
-
-```bash
-# Syntax checks
-python3 -m py_compile prototype/runtime-spike/runtime_spike.py
-bash -n prototype/runtime-spike/run_in_container.sh
-
-# linux/arm64 — actual existing ExpressVPN container (all 4 paths incl. real microsocks)
-bash prototype/runtime-spike/run_in_container.sh misioslav/expressvpn:latest-arm64 linux/arm64
-
-# linux/amd64 — Python 3.13 slim trixie container (paths a-c + SOCKS preflight validation)
-bash prototype/runtime-spike/run_in_container.sh python:3.13-slim-trixie linux/amd64
-```
+The non-production evaluation script used Python 3 stdlib only (no pip dependencies, no network, no TUN device, no ExpressVPN account, dummy credentials only) and ran inside containers with `--network none --read-only --tmpfs /tmp:rw,exec,size=32m`. The temporary prototype artifacts were removed after evaluation and are intentionally not shipped in this repository.
 
 ### Observed output — `linux/arm64` (`misioslav/expressvpn:latest-arm64`, Python `3.13.5`)
 
@@ -167,7 +153,7 @@ Exit code: `0` (`overall_ok: true`). Key JSON output:
 
 Exit code: `0` (`overall_ok: true`). All three pure-Python checks (`supervision`: `shutdown_ms: 46.5`, `http`: all 12 cases passed, `metrics`: stale/corrupt recovery + live-lock respect passed) and the `microsocks` preflight validation checks passed identically.
 
-**Platform limitation documented:** No pre-built `linux/amd64` ExpressVPN image was cached locally during this spike, and rebuilding the production `Dockerfile` is out of scope. Therefore, on `linux/amd64` the prototype explicitly recorded:
+**Platform limitation documented:** No pre-built `linux/amd64` ExpressVPN image was cached locally during this spike, and rebuilding the production `Dockerfile` is out of scope. Therefore, on `linux/amd64` the spike explicitly recorded:
 
 ```json
 "microsocks": {
@@ -179,7 +165,7 @@ Exit code: `0` (`overall_ok: true`). All three pure-Python checks (`supervision`
 
 Real `microsocks` binary execution on `linux/amd64` remains covered by CI build+smoke (and E03/E06 regression tests inside the built `linux/amd64` image).
 
-### Empirical findings from the prototype
+### Empirical findings from the spike
 
 1. **`microsocks -0` vs omitting `-0`:** In the compiled `microsocks` build inside `misioslav/expressvpn:latest-arm64`, `-u`/`-P` *values* are already overwritten in `/proc/<pid>/cmdline` after argument parsing even without `-0`, **but** `-i`, `-p`, and flags remain visible. Passing `-0` scrubs **all** command-line arguments (`'/usr/local/bin/microsocks                                                            '`). We should still pass `-0` unconditionally and keep preflight validation before spawning (plus note the brief startup race window between `execve` and `zero_arg` in `main()`).
 2. **`microsocks` silent-failure modes confirmed:** Both `-1` and `-w 127.0.0.1` without `-u`/`-P` exit with `returncode: 1` and `error: -1/-w options must be used together with user/pass`.
