@@ -658,55 +658,152 @@ run_cloudflare_speed_test() {
     SPEEDTEST_BODY="$filtered"
 }
 
+run_control_op() {
+    local op="$1"
+    shift
+    python3 - "$DESIRED_STATE_FILE" "$op" "$@" <<'PY'
+import fcntl, json, os, subprocess, sys, tempfile, time
+from pathlib import Path
+
+path = Path(sys.argv[1])
+op = sys.argv[2]
+args = sys.argv[3:]
+path.parent.mkdir(parents=True, exist_ok=True)
+control_lock_path = path.with_name(f".{path.name}-control.lock")
+
+
+def write_state(desired_connected, target="", protocol=""):
+    state_lock_path = path.with_name(f".{path.name}.lock")
+    with open(state_lock_path, "a+", encoding="utf-8") as lock_fh:
+        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+        try:
+            state = {}
+            if path.exists():
+                try:
+                    loaded = json.loads(path.read_text(encoding="utf-8"))
+                    if isinstance(loaded, dict):
+                        state = loaded
+                except Exception:
+                    state = {}
+            if desired_connected is not None:
+                state["desired_connected"] = bool(desired_connected)
+            if target:
+                state["target"] = target
+            if protocol:
+                state["protocol"] = protocol.lower()
+            state["updated_at"] = round(time.time(), 3)
+            fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    json.dump(state, fh, sort_keys=True)
+                    fh.write("\n")
+                    fh.flush()
+                    os.fsync(fh.fileno())
+                os.replace(tmp_name, path)
+            except Exception:
+                try:
+                    os.unlink(tmp_name)
+                except OSError:
+                    pass
+                raise
+        finally:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+
+
+def run_ctl(cmd_args):
+    try:
+        proc = subprocess.run(
+            cmd_args,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            errors="replace",
+        )
+        return proc.returncode, proc.stdout.rstrip("\n")
+    except OSError as exc:
+        return 1, str(exc)
+
+
+# Serialize control-API connect/disconnect operations with supervisor enforcement.
+# Lock ordering: control lock (outer) -> desired-state lock (inner).
+with open(control_lock_path, "a+", encoding="utf-8") as op_lock_fh:
+    fcntl.flock(op_lock_fh.fileno(), fcntl.LOCK_EX)
+    try:
+        if op == "connect":
+            success = False
+            resolved = ""
+            last_output = ""
+            for candidate in args:
+                rc, output = run_ctl(["expressvpnctl", "connect", candidate])
+                last_output = output
+                if rc == 0:
+                    success = True
+                    resolved = candidate
+                    break
+            if success:
+                try:
+                    write_state(True, target=resolved)
+                except Exception as exc:
+                    sys.stderr.write(f"[control-server] Failed to update desired state at {path}: {exc}\n")
+            print(json.dumps({"success": success, "message": last_output, "server": resolved}))
+        elif op == "disconnect":
+            # Persist desired_connected=false before disconnecting so the supervisor
+            # cannot observe desired_connected=true during teardown and reconnect.
+            try:
+                write_state(False)
+            except Exception as exc:
+                sys.stderr.write(f"[control-server] Failed to update desired state at {path}: {exc}\n")
+            rc, output = run_ctl(["expressvpnctl", "disconnect"])
+            print(json.dumps({"success": rc == 0, "message": output}))
+        else:
+            raise SystemExit(f"Unsupported control op: {op}")
+    finally:
+        fcntl.flock(op_lock_fh.fileno(), fcntl.LOCK_UN)
+PY
+}
+
 connect_server() {
     local server="$1"
-    local output success="false" resolved=""
-    local candidate last_output=""
+    local -a candidates=()
+    local candidate result_json
 
     CONNECT_STATUS_CODE="200 OK"
     CONNECT_BODY=""
 
     while IFS= read -r candidate; do
-        if output=$(expressvpnctl connect "$candidate" 2>&1); then
-            success="true"
-            resolved="$candidate"
-            last_output="$output"
-            break
-        fi
-        last_output="$output"
+        [[ -n "$candidate" ]] && candidates+=("$candidate")
     done < <(region_candidates "$server")
 
-    if [[ "$success" == "true" ]]; then
-        write_desired_state "true" "$resolved" ""
-    else
+    if ! result_json=$(run_control_op connect "${candidates[@]}"); then
+        CONNECT_STATUS_CODE="502 Bad Gateway"
+        CONNECT_BODY=$(jq -n --arg error "Failed to execute connect operation" '{success: false, message: $error, server: ""}')
+        return 0
+    fi
+
+    if [[ "$(printf '%s' "$result_json" | jq -r '.success // false')" != "true" ]]; then
         CONNECT_STATUS_CODE="502 Bad Gateway"
     fi
 
-    CONNECT_BODY=$(jq -n --arg success "$success" \
-          --arg message "$last_output" \
-          --arg server "$resolved" \
-          '{success: ($success == "true"), message: $message, server: $server}')
+    CONNECT_BODY="$result_json"
     return 0
 }
 
 disconnect_vpn() {
-    local output success="false"
+    local result_json
     DISCONNECT_STATUS_CODE="200 OK"
     DISCONNECT_BODY=""
 
-    # Persist desired_connected=false before disconnecting so the supervisor
-    # cannot observe desired_connected=true during teardown and reconnect.
-    write_desired_state "false" "" ""
+    if ! result_json=$(run_control_op disconnect); then
+        DISCONNECT_STATUS_CODE="502 Bad Gateway"
+        DISCONNECT_BODY=$(jq -n --arg error "Failed to execute disconnect operation" '{success: false, message: $error}')
+        return 0
+    fi
 
-    if output=$(expressvpnctl disconnect 2>&1); then
-        success="true"
-    else
+    if [[ "$(printf '%s' "$result_json" | jq -r '.success // false')" != "true" ]]; then
         DISCONNECT_STATUS_CODE="502 Bad Gateway"
     fi
 
-    DISCONNECT_BODY=$(jq -n --arg success "$success" \
-          --arg message "$output" \
-          '{success: ($success == "true"), message: $message}')
+    DISCONNECT_BODY="$result_json"
     return 0
 }
 

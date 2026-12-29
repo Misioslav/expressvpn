@@ -10,6 +10,7 @@ from __future__ import annotations
 import contextlib
 import io
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -267,21 +268,126 @@ exit 0
                 runtime.apply_dns_whitelist()
             self.assertIn("iptables not available; skipping DNS whitelist.", out.getvalue())
 
-    def test_network_lock_hook_honors_network_off(self) -> None:
-        with self.runtime_env(NETWORK="off") as runtime:
-            out = io.StringIO()
-            with contextlib.redirect_stdout(out):
-                runtime.apply_network_rules_after_connect(strict_lock=True)
-            self.assertIn("NETWORK=off; skipping Network Lock.", out.getvalue())
-        self.assertFalse(self.uname_log.exists())
+    def _install_real_uname_sh(self) -> None:
+        shutil.copy2(FILES_DIR / "uname.sh", self.expressvpn_dir / "uname.sh")
+        (self.expressvpn_dir / "uname.sh").chmod(0o755)
+        _write_exec(
+            self.bin_dir / "uname",
+            """#!/usr/bin/env bash
+if [[ "${1:-}" == "-r" ]]; then
+  printf '%s\\n' "${FAKE_UNAME_R:-6.1.0}"
+  exit 0
+fi
+exec /usr/bin/uname "$@"
+""",
+        )
+        _write_exec(
+            self.bin_dir / "expressvpnctl",
+            """#!/usr/bin/env bash
+printf '%s\\n' "$*" >> "${FAKE_CTL_LOG:?}"
+case "${1:-}" in
+  --timeout) shift 2 ;;
+esac
+case "${1:-}" in
+  get)
+    if [[ "${2:-}" == "connectionstate" ]]; then
+      cat "${FAKE_CTL_STATE_FILE:?}"
+    fi
+    exit 0
+    ;;
+  set)
+    if [[ "${2:-}" == "networklock" && "${FAKE_CTL_NETWORKLOCK_FAIL:-0}" == "1" ]]; then
+      echo "invalid networklock mode: ${3:-}" >&2
+      exit 1
+    fi
+    exit 0
+    ;;
+  connect)
+    if [[ "${FAKE_CTL_CONNECT_FAIL:-0}" == "1" ]]; then
+      echo "connect failed" >&2
+      exit 1
+    fi
+    printf 'Connected\\n' > "${FAKE_CTL_STATE_FILE:?}"
+    exit 0
+    ;;
+  *) exit 0 ;;
+esac
+""",
+        )
 
-        with self.runtime_env(NETWORK="on") as runtime:
+    def test_network_lock_hook_runs_uname_for_all_network_modes(self) -> None:
+        self._install_real_uname_sh()
+        cases = (
+            ("on", "6.1.0", "set networklock true"),
+            ("on", "4.4.180", "set networklock false"),
+            ("off", "6.1.0", "set networklock false"),
+            ("strict", "6.1.0", "set networklock strict"),
+            ("", "6.1.0", "set networklock true"),
+        )
+        for network_mode, kernel, expected_ctl in cases:
+            with self.subTest(network=network_mode, kernel=kernel):
+                self.ctl_log.write_text("", encoding="utf-8")
+                with self.runtime_env(NETWORK=network_mode, FAKE_UNAME_R=kernel) as runtime:
+                    out = io.StringIO()
+                    with contextlib.redirect_stdout(out):
+                        runtime.apply_network_rules_after_connect(strict_lock=True)
+                    self.assertNotIn("skipping Network Lock", out.getvalue())
+                ctl_lines = self.ctl_log.read_text(encoding="utf-8").splitlines()
+                self.assertIn(expected_ctl, ctl_lines)
+
+        # Strict mode still aborts when uname.sh fails (e.g. rejected pass-through mode).
+        with self.runtime_env(NETWORK="invalid-mode", FAKE_CTL_NETWORKLOCK_FAIL="1") as runtime:
+            with contextlib.redirect_stdout(io.StringIO()):
+                with self.assertRaises(SystemExit) as ctx:
+                    runtime.apply_network_rules_after_connect(strict_lock=True)
+            self.assertEqual(ctx.exception.code, 1)
+
+        # Non-strict mode (reconnect) logs and continues without raising.
+        with self.runtime_env(NETWORK="invalid-mode", FAKE_CTL_NETWORKLOCK_FAIL="1") as runtime:
             out = io.StringIO()
             with contextlib.redirect_stdout(out):
-                runtime.apply_network_rules_after_connect(strict_lock=True)
-            self.assertNotIn("skipping Network Lock", out.getvalue())
-        self.assertTrue(self.uname_log.exists())
-        self.assertIn("called", self.uname_log.read_text(encoding="utf-8"))
+                runtime.apply_network_rules_after_connect(strict_lock=False)
+            self.assertIn("Unable to apply Network Lock after connect.", out.getvalue())
+
+    def test_reconnect_applies_network_off_and_passthrough_modes(self) -> None:
+        self._install_real_uname_sh()
+        for network_mode, expected_ctl in (
+            ("off", "set networklock false"),
+            ("strict", "set networklock strict"),
+        ):
+            with self.subTest(network=network_mode):
+                self.ctl_log.write_text("", encoding="utf-8")
+                self.ctl_state.write_text("Disconnected\n", encoding="utf-8")
+                with self.runtime_env(
+                    NETWORK=network_mode,
+                    CONNECT_TIMEOUT="1.0",
+                    CONNECT_POLL_INTERVAL="0.05",
+                ) as runtime:
+                    runtime.target = "japan-tokyo"
+                    runtime.supervise_connection_once()
+                ctl_lines = self.ctl_log.read_text(encoding="utf-8").splitlines()
+                self.assertIn("connect japan-tokyo", ctl_lines)
+                self.assertIn(expected_ctl, ctl_lines)
+
+    def test_initial_handshake_disables_network_lock_and_aborts_on_timeout(self) -> None:
+        self._install_real_uname_sh()
+        self.ctl_log.write_text("", encoding="utf-8")
+        self.ctl_state.write_text("Disconnected\n", encoding="utf-8")
+        with self.runtime_env(
+            NETWORK="strict",
+            SERVER="japan-tokyo",
+            CONNECT_TIMEOUT="0.1",
+            CONNECT_POLL_INTERVAL="0.05",
+        ) as runtime:
+            runtime.wait_for_connection = lambda timeout=None, interval=None: False  # type: ignore[method-assign]
+            with contextlib.redirect_stdout(io.StringIO()):
+                with self.assertRaises(SystemExit) as ctx:
+                    runtime.configure_preferences()
+            self.assertEqual(ctx.exception.code, 1)
+            self.assertTrue(runtime._failure_flag.exists())
+        ctl_lines = self.ctl_log.read_text(encoding="utf-8").splitlines()
+        self.assertIn("set networklock false", ctl_lines)
+        self.assertNotIn("set networklock strict", ctl_lines)
 
     def test_reconnect_reapplies_rules_clears_flag_and_does_not_duplicate(self) -> None:
         with self.runtime_env(

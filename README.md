@@ -245,8 +245,7 @@ An unsupported value stops startup with a clear log message.
 
 ## Network Lock, LAN access and DNS whitelist
 
-- `NETWORK=on` enables Network Lock after a confirmed VPN connection. It is kept off during the initial handshake because it can block the connection after a restart.
-- If the host kernel does not support Network Lock (minimum Linux 4.9), `files/uname.sh` disables it and logs the reason.
+- Network Lock is kept off during the initial handshake because it can block the connection after a restart. After a confirmed connection (and on reconnect), `files/uname.sh` applies `NETWORK`: `on` maps to `true` (disabled on kernels older than Linux 4.9 with a log message), `off` maps to `false`, and other values are passed through to `expressvpnctl set networklock`.
 - `ALLOW_LAN=true` allows LAN traffic while Network Lock is active.
 - `LAN_CIDR` adds return routes for each listed CIDR through the container's default gateway and interface. Routes are reapplied after every reconnect.
 - `WHITELIST_DNS` adds idempotent iptables `ACCEPT` rules for UDP and TCP port 53 to `1.1.1.1`-style resolvers in chain `xvpn_dns_ip_exceptions`, attached at `OUTPUT` position 1. Existing rules and chains are reused rather than duplicated.
@@ -302,7 +301,7 @@ Notes:
 - `/v1/status` reports the `ip` field from `expressvpnctl get vpnip`. Depending on the client/daemon version this can be `"Unknown"` even while the tunnel is connected; use `/v1/ip` or `/v1/publicip/ip` to check the egress address.
 - `POST /v1/connect` defaults to `smart` when the body is empty; a supplied `server` must be a string. A successful connect returns `200` and the resolved region name; a failed connect returns `502`.
 - `POST /v1/vpn/settings` accepts a JSON object containing `protocol`, `region` and/or `allow_lan`. Invalid values return `400`; partial application failures return `500` with `errors` and `applied`. Successful updates return the applied fields and resolved region.
-- Connect, disconnect and settings updates write `/tmp/expressvpn/desired-state.json` under a file lock using atomic replacement. The supervisor reads this file so reconnects use the latest requested target, protocol and connected/disconnected state.
+- Connect, disconnect and settings updates write `/tmp/expressvpn/desired-state.json` under a file lock using atomic replacement. Control-API connect and disconnect operations also hold a shared control operation lock (`.desired-state.json-control.lock`) so the supervisor defers disconnect enforcement and reconnect ticks until an explicit connect or disconnect completes. The supervisor reads this file so reconnects use the latest requested target, protocol and connected/disconnected state.
 
 ### Request and error behavior
 

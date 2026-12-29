@@ -16,14 +16,22 @@ import os
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 TESTS_DIR = Path(__file__).resolve().parent
+REPO_ROOT = TESTS_DIR.parent
+FILES_DIR = REPO_ROOT / "files"
 if str(TESTS_DIR) not in sys.path:
     sys.path.insert(0, str(TESTS_DIR))
+if str(FILES_DIR) not in sys.path:
+    sys.path.insert(0, str(FILES_DIR))
 
+import supervisor  # noqa: E402
 from supervisor_lifecycle_test import _write_exec, base_env, stage_sandbox  # noqa: E402
 
 AUTH_USER = "admin"
@@ -1004,6 +1012,189 @@ exec "{wrapped_ctl}" "$@"
             self.assertIs(during_fail.get("desired_connected"), False)
             after_fail = json.loads(sb["desired_state"].read_text(encoding="utf-8"))
             self.assertIs(after_fail.get("desired_connected"), False)
+        finally:
+            td.cleanup()
+
+    def test_connect_after_disconnect_coordinates_with_overlapping_supervisor_tick(self) -> None:
+        td, sb, auth_toml = self._stage()
+        try:
+            auth = auth_headers()
+            state_file = sb["tmp"] / "ctl_state"
+            started_file = sb["tmp"] / "connect.started"
+            release_file = sb["tmp"] / "connect.release"
+            fail_file = sb["tmp"] / "connect.fail"
+            real_ctl = sb["bin"] / "expressvpnctl"
+            wrapped_ctl = sb["bin"] / "expressvpnctl.real"
+            real_ctl.rename(wrapped_ctl)
+            _write_exec(
+                real_ctl,
+                f"""#!/usr/bin/env bash
+if [[ "${{1:-}}" == "connect" ]]; then
+  printf 'started\\n' > "{started_file}"
+  deadline=$(( $(date +%s) + 5 ))
+  while [[ ! -f "{release_file}" && $(date +%s) -lt $deadline ]]; do
+    sleep 0.02
+  done
+  if [[ -f "{fail_file}" ]]; then
+    printf '%s\\n' "$*" >> "${{FAKE_CTL_LOG:?}}"
+    echo "simulated connect failure" >&2
+    exit 1
+  fi
+  printf '%s\\n' "$*" >> "${{FAKE_CTL_LOG:?}}"
+  printf 'Connected\\n' > "{state_file}"
+  mkdir -p "{sb['tun_dir']}"
+  exit 0
+fi
+exec "{wrapped_ctl}" "$@"
+""",
+            )
+
+            def wait_for(predicate: Any, timeout: float = 3.0) -> bool:
+                deadline = time.monotonic() + timeout
+                while time.monotonic() < deadline:
+                    if predicate():
+                        return True
+                    time.sleep(0.02)
+                return False
+
+            def start_request(
+                path: str, body: bytes = b""
+            ) -> tuple[threading.Thread, dict[str, Any]]:
+                holder: dict[str, Any] = {}
+
+                def worker() -> None:
+                    headers = list(auth)
+                    if body:
+                        headers.append(("Content-Length", str(len(body))))
+                    req = build_request("POST", path, headers=headers, body=body)
+                    status, _, data, proc = self._run(
+                        sb,
+                        auth_toml,
+                        req,
+                        FAKE_DISCONNECT_SETS_STATE="1",
+                    )
+                    holder["status"] = status
+                    holder["data"] = data
+                    holder["stderr"] = proc.stderr.decode(errors="replace")
+
+                thread = threading.Thread(target=worker)
+                thread.start()
+                return thread, holder
+
+            # Case 1: Success path — connect after disconnect must not be torn down
+            # by an overlapping supervisor tick while desired_connected is still false.
+            sb["desired_state"].write_text(
+                json.dumps({"desired_connected": False, "target": "smart"}) + "\n",
+                encoding="utf-8",
+            )
+            state_file.write_text("Disconnected\n", encoding="utf-8")
+            sb["ctl_log"].write_text("", encoding="utf-8")
+            connect_body = b'{"server":"japan tokyo"}'
+            t_conn, r_conn = start_request("/v1/connect", connect_body)
+            self.assertTrue(wait_for(started_file.exists), "connect did not start")
+
+            sup_env = self._env(sb, auth_toml, FAKE_DISCONNECT_SETS_STATE="1")
+            with mock.patch.dict(os.environ, sup_env, clear=True), mock.patch.object(
+                supervisor, "SYS_NET_DIR", str(sb["tun_dir"].parent)
+            ), mock.patch.object(
+                supervisor, "RUNTIME_STATE_DIR", str(sb["state_dir"])
+            ), mock.patch.object(
+                supervisor, "FAILURE_FLAG_PATH", str(sb["failure_flag"])
+            ):
+                runtime = supervisor.ExpressVPNRuntime()
+                runtime.desired_connected = False
+                runtime.supervise_connection_once()
+                self.assertTrue(runtime._control_op_deferred)
+                runtime._enforce_disconnected()
+                self.assertTrue(runtime._control_op_deferred)
+                self.assertNotIn("disconnect", sb["ctl_log"].read_text(encoding="utf-8"))
+
+                release_file.write_text("go\n", encoding="utf-8")
+                t_conn.join(timeout=5)
+                self.assertFalse(t_conn.is_alive())
+                self.assertEqual(r_conn["status"], 200, msg=r_conn)
+                self.assertIs(r_conn["data"].get("success"), True)
+                self.assertEqual(r_conn["data"].get("server"), "japan-tokyo")
+                ds = json.loads(sb["desired_state"].read_text(encoding="utf-8"))
+                self.assertIs(ds.get("desired_connected"), True)
+                self.assertEqual(ds.get("target"), "japan-tokyo")
+
+                # Subsequent tick sees desired_connected=true and keeps tunnel up.
+                runtime.supervise_connection_once()
+                self.assertFalse(runtime._control_op_deferred)
+                self.assertTrue(runtime.desired_connected)
+                self.assertTrue(runtime.last_connected)
+                self.assertEqual(state_file.read_text(encoding="utf-8").strip(), "Connected")
+                self.assertNotIn("disconnect", sb["ctl_log"].read_text(encoding="utf-8"))
+
+            # Case 2: Failure (502) path — overlapping supervisor tick defers and
+            # desired_connected remains false after the failed connect returns.
+            started_file.unlink()
+            release_file.unlink()
+            fail_file.write_text("fail\n", encoding="utf-8")
+            sb["desired_state"].write_text(
+                json.dumps({"desired_connected": False, "target": "smart"}) + "\n",
+                encoding="utf-8",
+            )
+            state_file.write_text("Disconnected\n", encoding="utf-8")
+            if sb["tun_dir"].exists():
+                sb["tun_dir"].rmdir()
+            sb["ctl_log"].write_text("", encoding="utf-8")
+            t_fail, r_fail = start_request("/v1/connect", b'{"server":"usa ny"}')
+            self.assertTrue(wait_for(started_file.exists), "failing connect did not start")
+
+            with mock.patch.dict(os.environ, sup_env, clear=True), mock.patch.object(
+                supervisor, "SYS_NET_DIR", str(sb["tun_dir"].parent)
+            ), mock.patch.object(
+                supervisor, "RUNTIME_STATE_DIR", str(sb["state_dir"])
+            ), mock.patch.object(
+                supervisor, "FAILURE_FLAG_PATH", str(sb["failure_flag"])
+            ):
+                runtime = supervisor.ExpressVPNRuntime()
+                runtime.desired_connected = False
+                runtime.supervise_connection_once()
+                self.assertTrue(runtime._control_op_deferred)
+
+                release_file.write_text("go\n", encoding="utf-8")
+                t_fail.join(timeout=5)
+                self.assertFalse(t_fail.is_alive())
+                self.assertEqual(r_fail["status"], 502, msg=r_fail)
+                self.assertIs(r_fail["data"].get("success"), False)
+                ds = json.loads(sb["desired_state"].read_text(encoding="utf-8"))
+                self.assertIs(ds.get("desired_connected"), False)
+                self.assertEqual(ds.get("target"), "smart")
+
+                runtime.supervise_connection_once()
+                self.assertFalse(runtime._control_op_deferred)
+                self.assertFalse(runtime.desired_connected)
+                self.assertEqual(state_file.read_text(encoding="utf-8").strip(), "Disconnected")
+
+            # Case 3: Concurrent disconnect issued while connect is in flight
+            # waits for the control lock and wins without being overwritten.
+            fail_file.unlink()
+            started_file.unlink()
+            release_file.unlink()
+            sb["ctl_log"].write_text("", encoding="utf-8")
+            t_conn2, r_conn2 = start_request("/v1/connect", b'{"server":"japan tokyo"}')
+            self.assertTrue(wait_for(started_file.exists), "second connect did not start")
+            t_disc, r_disc = start_request("/v1/disconnect")
+            time.sleep(0.15)
+            self.assertNotIn("disconnect", sb["ctl_log"].read_text(encoding="utf-8"))
+
+            release_file.write_text("go\n", encoding="utf-8")
+            t_conn2.join(timeout=5)
+            t_disc.join(timeout=5)
+            self.assertFalse(t_conn2.is_alive())
+            self.assertFalse(t_disc.is_alive())
+            self.assertEqual(r_conn2["status"], 200, msg=r_conn2)
+            self.assertEqual(r_disc["status"], 200, msg=r_disc)
+            ctl_lines = sb["ctl_log"].read_text(encoding="utf-8").splitlines()
+            self.assertIn("connect japan-tokyo", ctl_lines)
+            self.assertIn("disconnect", ctl_lines)
+            self.assertGreater(ctl_lines.index("disconnect"), ctl_lines.index("connect japan-tokyo"))
+            ds_final = json.loads(sb["desired_state"].read_text(encoding="utf-8"))
+            self.assertIs(ds_final.get("desired_connected"), False)
+            self.assertEqual(state_file.read_text(encoding="utf-8").strip(), "Disconnected")
         finally:
             td.cleanup()
 

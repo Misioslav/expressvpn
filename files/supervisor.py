@@ -8,6 +8,7 @@ environment variable names/defaults, optional command override behavior, and the
 
 from __future__ import annotations
 
+import contextlib
 import fcntl
 import json
 import os
@@ -23,7 +24,7 @@ import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 
 # Keep these path literals aligned with the container layout (and sandbox
 # staging in tests/runtime_characterization_test.sh).
@@ -108,6 +109,10 @@ def desired_state_path() -> Path:
     if override:
         return Path(override)
     return Path(RUNTIME_STATE_DIR) / "desired-state.json"
+
+
+def control_lock_path(state_path: Path) -> Path:
+    return state_path.with_name(f".{state_path.name}-control.lock")
 
 
 def health_status_path() -> Path:
@@ -504,6 +509,7 @@ class ExpressVPNRuntime:
     vpn_failure_count: int = 0
     shutdown_signal: int | None = None
     _state_error_logged: bool = False
+    _control_op_deferred: bool = False
     _last_health_state: dict[str, Any] | None = None
     _cleaned_up: bool = False
     _lock: threading.Lock = field(default_factory=threading.Lock)
@@ -675,7 +681,26 @@ class ExpressVPNRuntime:
             return proc.returncode
         return 0
 
-    def _enforce_disconnected(self) -> None:
+    @contextlib.contextmanager
+    def _try_control_lock(self) -> Iterator[bool]:
+        """Try to acquire the shared control-API operation lock without blocking."""
+        lock_path = control_lock_path(self._desired_state_file)
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        with open(lock_path, "a+", encoding="utf-8") as lock_fh:
+            try:
+                fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                yield False
+                return
+            try:
+                yield True
+            finally:
+                fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+
+    def _enforce_disconnected_locked(self) -> None:
+        self.sync_desired_state()
+        if self.desired_connected:
+            return
         tun_present = os.path.isdir(f"{SYS_NET_DIR}/tun0")
         connected = self.check_connected()
         if connected or tun_present:
@@ -688,6 +713,16 @@ class ExpressVPNRuntime:
         if not connected:
             self.vpn_failure_count = 0
             self.clear_failure_flag()
+
+    def _enforce_disconnected(self) -> None:
+        with self._try_control_lock() as acquired:
+            if not acquired:
+                if not self._control_op_deferred:
+                    log("Control API operation in progress; deferring disconnect enforcement.")
+                self._control_op_deferred = True
+                return
+            self._control_op_deferred = False
+            self._enforce_disconnected_locked()
 
     def wait_for_condition(
         self,
@@ -977,17 +1012,17 @@ class ExpressVPNRuntime:
             log(f"Unable to apply DNS whitelist rules: {exc}")
 
     def apply_network_rules_after_connect(self, *, strict_lock: bool = False) -> None:
-        """Apply configured Network Lock, LAN routes and DNS whitelist rules.
+        """Apply configured Network Lock mode, LAN routes and DNS whitelist rules.
 
         Called after every confirmed connection (initial startup and reconnect).
-        Network Lock is only enabled when NETWORK=on; LAN routes and DNS rules are
-        idempotent so reapplication after reconnect does not duplicate rules.
+        Always delegates to ``uname.sh`` so ``NETWORK=on``/``off`` and any
+        pass-through modes reach ``expressvpnctl set networklock`` while keeping
+        initial handshake suppression in ``configure_preferences()``. LAN routes
+        and DNS rules are idempotent so reapplication after reconnect does not
+        duplicate rules.
         """
-        if os.environ.get("NETWORK", "on") == "on":
-            if not self.apply_network_lock(strict=strict_lock):
-                log("Unable to apply Network Lock after connect.")
-        else:
-            log("NETWORK=off; skipping Network Lock.")
+        if not self.apply_network_lock(strict=strict_lock):
+            log("Unable to apply Network Lock after connect.")
         self.apply_lan_routes()
         self.apply_dns_whitelist()
 
@@ -1380,28 +1415,35 @@ class ExpressVPNRuntime:
             svc.check(now)
 
     def supervise_connection_once(self) -> None:
-        self.sync_desired_state()
-        failure_threshold = _parse_int_env(
-            "RECONNECT_FAILURE_THRESHOLD", DEFAULT_RECONNECT_FAILURE_THRESHOLD
-        )
-        if not self.desired_connected:
-            self._enforce_disconnected()
-            return
+        with self._try_control_lock() as acquired:
+            if not acquired:
+                if not self._control_op_deferred:
+                    log("Control API operation in progress; deferring supervision tick.")
+                self._control_op_deferred = True
+                return
+            self._control_op_deferred = False
+            self.sync_desired_state()
+            failure_threshold = _parse_int_env(
+                "RECONNECT_FAILURE_THRESHOLD", DEFAULT_RECONNECT_FAILURE_THRESHOLD
+            )
+            if not self.desired_connected:
+                self._enforce_disconnected_locked()
+                return
 
-        tun_present = os.path.isdir(f"{SYS_NET_DIR}/tun0")
-        connected = self.check_connected()
-        if connected and tun_present:
-            self.last_connected = True
-            self.vpn_failure_count = 0
-            self.clear_failure_flag()
-            return
+            tun_present = os.path.isdir(f"{SYS_NET_DIR}/tun0")
+            connected = self.check_connected()
+            if connected and tun_present:
+                self.last_connected = True
+                self.vpn_failure_count = 0
+                self.clear_failure_flag()
+                return
 
-        # Re-check desired state right before reconnecting to prevent a race
-        # with a concurrent POST /v1/disconnect.
-        self.sync_desired_state()
-        if not self.desired_connected:
-            self._enforce_disconnected()
-            return
+            # Re-check desired state right before reconnecting to prevent a race
+            # with a concurrent POST /v1/disconnect.
+            self.sync_desired_state()
+            if not self.desired_connected:
+                self._enforce_disconnected_locked()
+                return
 
         self.last_connected = False
         log(f"VPN down (missing tun0 or not connected). Attempting reconnect to {self.target}...")
@@ -1458,7 +1500,10 @@ class ExpressVPNRuntime:
                 interval = _parse_float_env(
                     "CONNECTION_CHECK_INTERVAL", DEFAULT_CONNECTION_CHECK_INTERVAL, minimum=0.1
                 )
-                next_conn_check = now + interval
+                if self._control_op_deferred:
+                    next_conn_check = now + min(interval, service_tick)
+                else:
+                    next_conn_check = now + interval
                 if self.daemon_status.running:
                     next_daemon_check = min(next_daemon_check, now + interval)
                 next_health_write = min(next_health_write, now + interval)
