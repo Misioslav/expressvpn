@@ -7,6 +7,7 @@ Container based on [polkaned/expressvpn](https://github.com/polkaned/dockerfiles
 ## Table of Contents
 
 - [Features](#features)
+- [ARM64 support (experimental)](#arm64-support-experimental)
 - [Quickstart (docker run)](#quickstart-docker-run)
 - [Docker Compose](#docker-compose)
 - [Configuration](#configuration)
@@ -33,7 +34,35 @@ Container based on [polkaned/expressvpn](https://github.com/polkaned/dockerfiles
 - Optional control server API to query status and control connections.
 - Healthcheck with optional DDNS/IP validation and healthchecks.io support.
 - DNS whitelist for custom resolvers.
-- Built on `debian:trixie-slim` for `linux/amd64` and `linux/arm64` (64-bit ARM only) with updated system packages.
+- Built on `debian:trixie-slim` for `linux/amd64` and `linux/arm64` (experimental, 64-bit ARM only) with updated system packages.
+
+## ARM64 support (experimental)
+
+> **Experimental:** `linux/arm64` support is new and waiting for user feedback and broader real-world testing before it is promoted to the default `latest` and version tags.
+
+A dedicated ARM64 image for ExpressVPN 14.4.0.16799 is published on Docker Hub:
+
+- Tag: `misioslav/expressvpn:14.4.0.16799-arm64` (`linux/arm64` only)
+- Docker Hub: [misioslav/expressvpn tags](https://hub.docker.com/r/misioslav/expressvpn/tags)
+- Pull: `docker pull misioslav/expressvpn:14.4.0.16799-arm64`
+
+Use the same `docker run` or Compose options as the `linux/amd64` image, replacing the image tag with `misioslav/expressvpn:14.4.0.16799-arm64`. The ARM64 image is 64-bit ARM only; 32-bit ARM (`armhf`/`linux/arm/v7`) is not supported because the upstream ExpressVPN and `cloudflare-speed-cli` payloads do not provide 32-bit ARM builds.
+
+### What has been verified
+
+- Automated smoke tests build and check both `linux/amd64` and `linux/arm64` in CI (`.github/workflows/build.yml` and `scripts/smoke-test.sh`): architecture, ELF machine types, ExpressVPN and `cloudflare-speed-cli` versions, shared libraries, shell syntax, and service startup.
+- Live acceptance on a native ARM64 host (Apple Silicon / OrbStack `linux/arm64`, bridge networking) connected to `germany-berlin` with `lightwaytcp`, created `tun0`, and exited through an ExpressVPN Berlin IP while the host network stayed unchanged.
+- The existing architecture-neutral `Dockerfile` and official upstream installer payloads are used for both architectures; no patched or self-hosted binaries are included.
+
+### Known limitations and issues
+
+- **Experimental only:** `latest` and `14.4.0.16799` still point to the `linux/amd64` image; use the explicit `14.4.0.16799-arm64` tag on ARM64. A multi-architecture manifest is not published yet.
+- **Limited live testing:** the ARM64 live test was performed on one native ARM64 environment with `germany-berlin` and `lightwaytcp`. Other ARM64 boards/distributions, regions, protocols, LAN routing, metrics, control server, and SOCKS proxy combinations still need wider testing.
+- **CI does not connect to ExpressVPN:** automated checks are credential-free and do not require `/dev/net/tun`, `NET_ADMIN`, or an ExpressVPN account; live VPN acceptance remains a manual test.
+- **OrbStack caveat:** OrbStack does not expose `/dev/net/tun` to containers by default. Create it inside the test container before starting ExpressVPN (`mkdir -p /dev/net && mknod /dev/net/tun c 10 200`), or use a Linux host with TUN. In local testing, the ExpressVPN daemon occasionally stopped responding during container startup on OrbStack and worked after restarting the test container.
+- **Unsupported:** 32-bit ARM (`armhf`/`linux/arm/v7`) is not supported.
+
+Please report ARM64 results or problems on [GitHub issue #60](https://github.com/Misioslav/expressvpn/issues/60).
 
 ## Quickstart (docker run)
 
@@ -436,4 +465,10 @@ If the native `ubuntu-24.04-arm` runner is unavailable (for example in a fork), 
 
 ```bash
 docker pull misioslav/expressvpn
+```
+
+For the experimental ARM64 image:
+
+```bash
+docker pull misioslav/expressvpn:14.4.0.16799-arm64
 ```
