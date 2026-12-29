@@ -470,6 +470,7 @@ class ExpressVPNRuntime:
     vpn_failure_count: int = 0
     shutdown_signal: int | None = None
     _state_error_logged: bool = False
+    _last_health_state: dict[str, Any] | None = None
     _cleaned_up: bool = False
     _lock: threading.Lock = field(default_factory=threading.Lock)
     _backoff_schedule: tuple[float, ...] = field(default_factory=_parse_backoff_schedule)
@@ -1267,12 +1268,12 @@ class ExpressVPNRuntime:
             return False
         return True
 
-    def write_health_status(self, *, force_unhealthy: bool = False) -> None:
+    def _build_health_state(self, *, force_unhealthy: bool = False) -> dict[str, Any]:
         services_map: dict[str, Any] = {"vpn_daemon": self.daemon_status.snapshot()}
         for svc in self.services:
             services_map[svc.name] = svc.snapshot()
         healthy = False if force_unhealthy else self.is_overall_healthy()
-        payload = {
+        return {
             "healthy": healthy,
             "vpn": {
                 "desired_connected": self.desired_connected,
@@ -1282,24 +1283,32 @@ class ExpressVPNRuntime:
                 "consecutive_failures": self.vpn_failure_count,
             },
             "services": services_map,
-            "updated_at": round(time.time(), 3),
         }
+
+    def write_health_status(self, *, force_unhealthy: bool = False) -> None:
+        payload = self._build_health_state(force_unhealthy=force_unhealthy)
+        payload["updated_at"] = round(time.time(), 3)
         try:
             _atomic_write_json(self._health_file, payload)
         except OSError as exc:
             log(f"Unable to write health status file {self._health_file}: {exc}")
 
-    def supervise_services(self) -> None:
+    def supervise_services(self, *, check_daemon: bool = True) -> None:
         now = time.monotonic()
-        if not self.check_daemon():
-            self.daemon_status.running = False
-            log("VPN daemon check failed; attempting recovery.")
-            self._attempt_daemon_restart(now)
-        else:
-            self.daemon_status.running = True
-            self.daemon_status.consecutive_failures = 0
-            self.daemon_status.last_error = None
-            self.daemon_status.next_restart_at = 0.0
+        if check_daemon:
+            was_running = self.daemon_status.running
+            if not self.check_daemon():
+                self.daemon_status.running = False
+                if was_running:
+                    log("VPN daemon check failed; attempting recovery.")
+                self._attempt_daemon_restart(now)
+            else:
+                if not was_running:
+                    log("VPN daemon check recovered.")
+                self.daemon_status.running = True
+                self.daemon_status.consecutive_failures = 0
+                self.daemon_status.last_error = None
+                self.daemon_status.next_restart_at = 0.0
 
         for svc in self.services:
             svc.check(now)
@@ -1349,17 +1358,34 @@ class ExpressVPNRuntime:
         service_tick = min(interval, max(0.05, self._backoff_schedule[0] / 2.0))
         log(f"Entering supervision loop (interval {interval:g}s) to keep {self.target} connected.")
         next_conn_check = 0.0
+        next_daemon_check = 0.0
+        next_health_write = 0.0
         while not self.stop_event.is_set():
             now = time.monotonic()
-            self.supervise_services()
+            do_daemon_check = now >= next_daemon_check
+            self.supervise_services(check_daemon=do_daemon_check)
+            if do_daemon_check:
+                if self.daemon_status.running:
+                    next_daemon_check = now + interval
+                else:
+                    retry_at = self.daemon_status.next_restart_at
+                    next_daemon_check = retry_at if retry_at > now else now + interval
             if now >= next_conn_check:
                 self.supervise_connection_once()
                 interval = _parse_float_env(
                     "CONNECTION_CHECK_INTERVAL", DEFAULT_CONNECTION_CHECK_INTERVAL, minimum=0.1
                 )
                 next_conn_check = now + interval
-            self.write_health_status()
-            wait_time = min(service_tick, max(0.05, next_conn_check - time.monotonic()))
+                if self.daemon_status.running:
+                    next_daemon_check = min(next_daemon_check, now + interval)
+                next_health_write = min(next_health_write, now + interval)
+            health_state = self._build_health_state()
+            if health_state != self._last_health_state or now >= next_health_write:
+                self.write_health_status()
+                self._last_health_state = health_state
+                next_health_write = now + interval
+            next_wake = min(next_conn_check, next_daemon_check, next_health_write)
+            wait_time = min(service_tick, max(0.05, next_wake - time.monotonic()))
             self.stop_event.wait(wait_time)
 
     def stop_services(self) -> None:
