@@ -963,6 +963,211 @@ class SupervisorLifecycleTests(unittest.TestCase):
             self.assertFalse(sb["failure_flag"].exists())
             self.assertFalse(sb["pid_file"].exists())
 
+    def test_desired_disconnected_enforces_disconnect_and_handles_failure(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="evpn-life-") as td:
+            sb = stage_sandbox(Path(td))
+            sb["tun_dir"].mkdir(parents=True, exist_ok=True)
+            state_file = sb["tmp"] / "ctl_state"
+            state_file.write_text("Connected\n", encoding="utf-8")
+            sb["desired_state"].write_text(json.dumps({"desired_connected": False}) + "\n", encoding="utf-8")
+            sb["failure_flag"].touch()
+
+            old_env = os.environ.copy()
+            old_sys_net = supervisor.SYS_NET_DIR
+            try:
+                os.environ.update(
+                    base_env(
+                        sb,
+                        DESIRED_STATE_FILE=str(sb["desired_state"]),
+                        FAKE_CTL_STATE_FILE=str(state_file),
+                        FAKE_DISCONNECT_SETS_STATE="1",
+                    )
+                )
+                supervisor.SYS_NET_DIR = str(sb["tun_dir"].parent)
+                runtime = supervisor.ExpressVPNRuntime()
+                runtime._desired_state_file = sb["desired_state"]
+                runtime._failure_flag = sb["failure_flag"]
+                runtime._health_file = sb["health_file"]
+                runtime.desired_connected = True
+                runtime.last_connected = True
+                runtime.vpn_failure_count = 2
+
+                runtime.supervise_connection_once()
+                ctl_lines = sb["ctl_log"].read_text(encoding="utf-8").splitlines()
+                self.assertIn("disconnect", ctl_lines)
+                self.assertFalse(any(line.startswith("connect ") for line in ctl_lines))
+                self.assertFalse(runtime.desired_connected)
+                self.assertFalse(runtime.last_connected)
+                self.assertEqual(runtime.vpn_failure_count, 0)
+                self.assertFalse(sb["failure_flag"].exists())
+
+                # Stale tun0 with Disconnected state still invokes disconnect and clears failure state.
+                sb["ctl_log"].write_text("", encoding="utf-8")
+                sb["failure_flag"].touch()
+                runtime.vpn_failure_count = 1
+                runtime.supervise_connection_once()
+                ctl_lines = sb["ctl_log"].read_text(encoding="utf-8").splitlines()
+                self.assertIn("disconnect", ctl_lines)
+                self.assertFalse(runtime.last_connected)
+                self.assertEqual(runtime.vpn_failure_count, 0)
+                self.assertFalse(sb["failure_flag"].exists())
+
+                # Already disconnected with no tun0 does not call disconnect.
+                sb["tun_dir"].rmdir()
+                sb["ctl_log"].write_text("", encoding="utf-8")
+                runtime.supervise_connection_once()
+                ctl_lines = sb["ctl_log"].read_text(encoding="utf-8").splitlines()
+                self.assertNotIn("disconnect", ctl_lines)
+                self.assertFalse(runtime.last_connected)
+
+                # If disconnect fails while still Connected, keep last_connected=True
+                # and do not clear failure state.
+                state_file.write_text("Connected\n", encoding="utf-8")
+                sb["tun_dir"].mkdir(parents=True, exist_ok=True)
+                sb["failure_flag"].touch()
+                runtime.vpn_failure_count = 2
+                os.environ["FAKE_CTL_DISCONNECT_FAIL"] = "1"
+                runtime.supervise_connection_once()
+                self.assertTrue(runtime.last_connected)
+                self.assertEqual(runtime.vpn_failure_count, 2)
+                self.assertTrue(sb["failure_flag"].exists())
+            finally:
+                supervisor.SYS_NET_DIR = old_sys_net
+                os.environ.clear()
+                os.environ.update(old_env)
+
+    def test_supervise_connection_once_guards_disconnect_race(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="evpn-life-") as td:
+            sb = stage_sandbox(Path(td))
+            state_file = sb["tmp"] / "ctl_state"
+            state_file.write_text("Disconnected\n", encoding="utf-8")
+            sb["desired_state"].write_text(json.dumps({"desired_connected": True, "target": "smart"}) + "\n", encoding="utf-8")
+
+            old_env = os.environ.copy()
+            old_sys_net = supervisor.SYS_NET_DIR
+            try:
+                os.environ.update(
+                    base_env(
+                        sb,
+                        DESIRED_STATE_FILE=str(sb["desired_state"]),
+                        FAKE_CTL_STATE_FILE=str(state_file),
+                        FAKE_DISCONNECT_SETS_STATE="1",
+                    )
+                )
+                supervisor.SYS_NET_DIR = str(sb["tun_dir"].parent)
+
+                # Case 1: desired_connected flips false after initial sync, before connect_region.
+                runtime = supervisor.ExpressVPNRuntime()
+                runtime._desired_state_file = sb["desired_state"]
+                runtime._failure_flag = sb["failure_flag"]
+                runtime._health_file = sb["health_file"]
+                runtime.desired_connected = True
+                connect_calls: list[str] = []
+                orig_check = runtime.check_connected
+
+                def check_and_flip() -> bool:
+                    res = orig_check()
+                    sb["desired_state"].write_text(
+                        json.dumps({"desired_connected": False, "target": "smart"}) + "\n",
+                        encoding="utf-8",
+                    )
+                    return res
+
+                runtime.check_connected = check_and_flip  # type: ignore[method-assign]
+                runtime.connect_region = lambda region: (connect_calls.append(region) or (0, region))  # type: ignore[method-assign]
+                runtime.supervise_connection_once()
+                self.assertEqual(connect_calls, [])
+                self.assertFalse(runtime.desired_connected)
+                self.assertFalse(runtime.last_connected)
+
+                # Case 2: desired_connected flips false during connect_region; supervisor
+                # immediately disconnects without applying network rules or leaving connected=True.
+                sb["desired_state"].write_text(json.dumps({"desired_connected": True, "target": "smart"}) + "\n", encoding="utf-8")
+                sb["ctl_log"].write_text("", encoding="utf-8")
+                runtime2 = supervisor.ExpressVPNRuntime()
+                runtime2._desired_state_file = sb["desired_state"]
+                runtime2._failure_flag = sb["failure_flag"]
+                runtime2._health_file = sb["health_file"]
+                runtime2.desired_connected = True
+                rules_applied = False
+
+                def fake_connect(region: str) -> tuple[int, str]:
+                    state_file.write_text("Connected\n", encoding="utf-8")
+                    sb["tun_dir"].mkdir(parents=True, exist_ok=True)
+                    sb["desired_state"].write_text(
+                        json.dumps({"desired_connected": False, "target": region}) + "\n",
+                        encoding="utf-8",
+                    )
+                    return 0, region
+
+                def fake_rules(*, strict_lock: bool = False) -> None:
+                    nonlocal rules_applied
+                    rules_applied = True
+
+                runtime2.connect_region = fake_connect  # type: ignore[method-assign]
+                runtime2.apply_network_rules_after_connect = fake_rules  # type: ignore[method-assign]
+                runtime2.supervise_connection_once()
+                self.assertFalse(rules_applied)
+                self.assertFalse(runtime2.desired_connected)
+                self.assertFalse(runtime2.last_connected)
+                self.assertIn("disconnect", sb["ctl_log"].read_text(encoding="utf-8").splitlines())
+            finally:
+                supervisor.SYS_NET_DIR = old_sys_net
+                os.environ.clear()
+                os.environ.update(old_env)
+
+    def test_supervise_loop_enforces_disconnect_promptly_on_long_interval(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="evpn-life-") as td:
+            sb = stage_sandbox(Path(td))
+            sb["tun_dir"].mkdir(parents=True, exist_ok=True)
+            state_file = sb["tmp"] / "ctl_state"
+            state_file.write_text("Connected\n", encoding="utf-8")
+            env = base_env(
+                sb,
+                DESIRED_STATE_FILE=str(sb["desired_state"]),
+                FAKE_CTL_STATE_FILE=str(state_file),
+                FAKE_CTL_CONNECT_SET_CONNECTED="1",
+                FAKE_DISCONNECT_SETS_STATE="1",
+                CONNECTION_CHECK_INTERVAL="30.0",
+                SERVICE_RESTART_BACKOFF_BASE="0.1",
+            )
+            proc = subprocess.Popen(
+                ["bash", str(sb["expressvpn"] / "start.sh")],
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            try:
+                self.assertTrue(
+                    wait_until(
+                        lambda: sb["health_file"].exists()
+                        and json.loads(sb["health_file"].read_text())["vpn"]["desired_connected"] is True
+                        and json.loads(sb["health_file"].read_text())["vpn"]["connected"] is True,
+                        timeout=5.0,
+                    )
+                )
+                sb["ctl_log"].write_text("", encoding="utf-8")
+                # Flip desired state to false while tunnel stays Connected (simulating race).
+                sb["desired_state"].write_text(
+                    json.dumps({"desired_connected": False, "target": "smart"}) + "\n",
+                    encoding="utf-8",
+                )
+                enforced = wait_until(
+                    lambda: sb["health_file"].exists()
+                    and json.loads(sb["health_file"].read_text())["vpn"]["desired_connected"] is False
+                    and json.loads(sb["health_file"].read_text())["vpn"]["connected"] is False
+                    and "disconnect" in sb["ctl_log"].read_text(encoding="utf-8").splitlines(),
+                    timeout=3.0,
+                )
+                self.assertTrue(enforced, "expected supervisor loop to enforce disconnect promptly")
+                self.assertNotIn("connect ", sb["ctl_log"].read_text(encoding="utf-8"))
+            finally:
+                proc.send_signal(signal.SIGTERM)
+                out, err = proc.communicate(timeout=5)
+            self.assertEqual(proc.returncode, 0, msg=out + err)
+            self.assertIn("Desired VPN state is disconnected while tunnel is active; disconnecting.", out)
+
 
 if __name__ == "__main__":
     unittest.main()

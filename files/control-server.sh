@@ -694,9 +694,12 @@ disconnect_vpn() {
     DISCONNECT_STATUS_CODE="200 OK"
     DISCONNECT_BODY=""
 
+    # Persist desired_connected=false before disconnecting so the supervisor
+    # cannot observe desired_connected=true during teardown and reconnect.
+    write_desired_state "false" "" ""
+
     if output=$(expressvpnctl disconnect 2>&1); then
         success="true"
-        write_desired_state "false" "" ""
     else
         DISCONNECT_STATUS_CODE="502 Bad Gateway"
     fi

@@ -627,6 +627,33 @@ class ExpressVPNRuntime:
         except (OSError, subprocess.SubprocessError):
             return False
 
+    def disconnect_vpn(self) -> int:
+        try:
+            proc = _run_cmd(["expressvpnctl", "disconnect"], timeout=10.0)
+        except (OSError, subprocess.SubprocessError) as exc:
+            log(f"Unable to disconnect VPN: {exc}")
+            return 1
+        if proc.returncode != 0:
+            output = _combined_output(proc)
+            if output:
+                log(output)
+            return proc.returncode
+        return 0
+
+    def _enforce_disconnected(self) -> None:
+        tun_present = os.path.isdir(f"{SYS_NET_DIR}/tun0")
+        connected = self.check_connected()
+        if connected or tun_present:
+            log("Desired VPN state is disconnected while tunnel is active; disconnecting.")
+            rc = self.disconnect_vpn()
+            connected = self.check_connected()
+            if rc != 0:
+                log(f"Disconnect enforcement failed (rc={rc}); will retry.")
+        self.last_connected = connected
+        if not connected:
+            self.vpn_failure_count = 0
+            self.clear_failure_flag()
+
     def wait_for_condition(
         self,
         check_fn: Callable[[], bool],
@@ -1310,9 +1337,7 @@ class ExpressVPNRuntime:
             "RECONNECT_FAILURE_THRESHOLD", DEFAULT_RECONNECT_FAILURE_THRESHOLD
         )
         if not self.desired_connected:
-            self.last_connected = self.check_connected()
-            self.vpn_failure_count = 0
-            self.clear_failure_flag()
+            self._enforce_disconnected()
             return
 
         tun_present = os.path.isdir(f"{SYS_NET_DIR}/tun0")
@@ -1323,10 +1348,25 @@ class ExpressVPNRuntime:
             self.clear_failure_flag()
             return
 
+        # Re-check desired state right before reconnecting to prevent a race
+        # with a concurrent POST /v1/disconnect.
+        self.sync_desired_state()
+        if not self.desired_connected:
+            self._enforce_disconnected()
+            return
+
         self.last_connected = False
         log(f"VPN down (missing tun0 or not connected). Attempting reconnect to {self.target}...")
         rc, _ = self.connect_region(self.target)
+        self.sync_desired_state()
+        if not self.desired_connected:
+            self._enforce_disconnected()
+            return
         if rc == 0 and self.wait_for_connection():
+            self.sync_desired_state()
+            if not self.desired_connected:
+                self._enforce_disconnected()
+                return
             log("Re-applying network rules after reconnect.")
             self.apply_network_rules_after_connect(strict_lock=False)
             self.vpn_failure_count = 0
@@ -1352,6 +1392,10 @@ class ExpressVPNRuntime:
         while not self.stop_event.is_set():
             now = time.monotonic()
             self.supervise_services()
+            prev_desired_connected = self.desired_connected
+            self.sync_desired_state()
+            if not self.desired_connected and prev_desired_connected:
+                next_conn_check = now
             if now >= next_conn_check:
                 self.supervise_connection_once()
                 interval = _parse_float_env(
