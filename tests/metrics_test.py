@@ -439,6 +439,15 @@ class InterfaceAndRateTests(MetricsTestBase):
 
 
 class MetricsServerTests(MetricsTestBase):
+    def test_metrics_cgi_rejects_non_get_without_httpd(self):
+        self.make_interface("tun0", operstate="up")
+        result = self.run_metrics(REQUEST_METHOD="POST")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Status: 405 Method Not Allowed", result.stdout)
+        self.assertIn("method not allowed", result.stdout)
+        self.assertNotIn("expressvpn_connection_status", result.stdout)
+        self.assertFalse(self.state_file.exists())
+
     def test_fallback_server_configured_path_and_metrics_alias(self):
         self.make_interface("tun0", operstate="unknown", carrier="1")
         get_custom = "GET /custom.cgi HTTP/1.1\r\nHost: localhost\r\n\r\n"
