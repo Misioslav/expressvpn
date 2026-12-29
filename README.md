@@ -33,7 +33,7 @@ Container based on [polkaned/expressvpn](https://github.com/polkaned/dockerfiles
 - Optional control server API to query status and control connections.
 - Healthcheck with optional DDNS/IP validation and healthchecks.io support.
 - DNS whitelist for custom resolvers.
-- Built on `debian:trixie-slim` (amd64) with updated system packages.
+- Built on `debian:trixie-slim` for `linux/amd64` and `linux/arm64` (64-bit ARM only) with updated system packages.
 
 ## Quickstart (docker run)
 
@@ -396,9 +396,39 @@ Install `tunctl` if it is not present (`dnf install tunctl` or the `usermode-too
 
 ## Building
 
+Supported platforms are `linux/amd64` and `linux/arm64` (64-bit ARM only; 32-bit ARM/`armhf` is not supported, matching the upstream ExpressVPN and `cloudflare-speed-cli` payloads). Upstream ExpressVPN supports 64-bit Raspberry Pi OS Bookworm and above, 64-bit Debian 12+ and other 64-bit ARM Linux hosts.
+
+`expressbuild.sh` loads one local image for the host architecture by default:
+
 ```bash
-./expressbuild.sh 5.0.1.11498 test-repo
+./expressbuild.sh 14.4.0.16799 test-repo
 ```
+
+Choose a local platform explicitly with `PLATFORMS` or the optional fifth argument:
+
+```bash
+./expressbuild.sh 14.4.0.16799 test-repo latest load linux/arm64
+PLATFORMS=linux/amd64 ./expressbuild.sh 14.4.0.16799 test-repo latest load
+```
+
+Push a multi-architecture manifest (defaults to `linux/amd64,linux/arm64`):
+
+```bash
+./expressbuild.sh 14.4.0.16799 test-repo latest push
+```
+
+`PLATFORMS` and the fifth argument work for `push` too; the fifth argument takes precedence. `load` accepts only one platform.
+
+The active Docker buildx builder must support every requested platform. On x86_64 hosts that need to build/test ARM64 locally, install QEMU/binfmt and use a `docker-container` builder:
+
+```bash
+docker run --privileged --rm tonistiigi/binfmt --install arm64
+docker buildx create --name multiarch --driver docker-container --use --bootstrap
+docker buildx build --platform linux/arm64 -t local/expressvpn:arm64 --load .
+bash scripts/smoke-test.sh local/expressvpn:arm64 linux/arm64
+```
+
+The same smoke test runs on CI for `linux/amd64` (native `ubuntu-latest`) and `linux/arm64` (native `ubuntu-24.04-arm`). It does not need an ExpressVPN account or a TUN device; a live VPN connection still requires a real account, `/dev/net/tun` and `NET_ADMIN`.
 
 ## Download
 

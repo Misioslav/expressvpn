@@ -2,30 +2,110 @@
 set -euo pipefail
 
 # ExpressVPN Docker Build Script
-# Builds ExpressVPN image for Debian trixie-slim on amd64
-# Builds ExpressVPN image for Debian trixie-slim on amd64
+# Builds ExpressVPN image for Debian trixie-slim on linux/amd64 and linux/arm64
+# Supports the 64-bit ARM target only; 32-bit ARM is not supported upstream.
 
 usage() {
-  echo "Usage: $0 <version> <repository> [tag] [action]"
-  echo "Defaults: tag=latest, action=load"
-  echo "Action: 'load' (local) or 'push' (to registry)"
+  echo "Usage: $0 <version> <repository> [tag] [action] [platforms]"
+  echo "Defaults: tag=latest, action=load, platforms=host architecture for load"
+  echo "Action: 'load' (local single platform) or 'push' (registry, multi-platform by default)"
+  echo "Platforms: comma-separated linux/amd64 and/or linux/arm64 (or PLATFORMS env)"
   exit 1
 }
 
+host_platform() {
+  local machine
+  machine="$(uname -m)"
+  case "$machine" in
+    x86_64|amd64) printf 'linux/amd64\n' ;;
+    aarch64|arm64) printf 'linux/arm64\n' ;;
+    *)
+      echo "Unsupported host architecture '${machine}'. Supported platforms: linux/amd64, linux/arm64." >&2
+      exit 1
+      ;;
+  esac
+}
+
+normalize_platforms() {
+  local raw="$1" platform normalized=""
+  local -a requested
+  IFS=',' read -r -a requested <<<"$raw"
+  for platform in "${requested[@]}"; do
+    platform="$(printf '%s' "$platform" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+    case "$platform" in
+      linux/amd64|linux/arm64) ;;
+      *)
+        echo "Unsupported platform '${platform}'. Supported platforms: linux/amd64, linux/arm64." >&2
+        exit 1
+        ;;
+    esac
+    if [[ -z "$normalized" ]]; then
+      normalized="$platform"
+    else
+      normalized="${normalized},${platform}"
+    fi
+  done
+  printf '%s\n' "$normalized"
+}
+
+builder_platforms() {
+  local output platforms
+  if ! output="$(docker buildx inspect --bootstrap 2>/dev/null)"; then
+    echo "Unable to inspect the active buildx builder." >&2
+    echo "Configure a multi-platform builder with QEMU/binfmt (for example docker-container driver) or a native ARM64 builder, then retry." >&2
+    return 1
+  fi
+  platforms="$(printf '%s\n' "$output" | sed -n 's/^[[:space:]]*Platforms:[[:space:]]*//p' | head -n 1)"
+  if [[ -z "$platforms" ]]; then
+    echo "Unable to determine the active buildx builder platforms." >&2
+    echo "Configure a multi-platform builder with QEMU/binfmt (for example docker-container driver) or a native ARM64 builder, then retry." >&2
+    return 1
+  fi
+  printf '%s\n' "$platforms"
+}
+
+check_builder_support() {
+  local requested="$1" supported entry requested_platform
+  local -a entries requested_platforms
+  supported="$(builder_platforms)" || return 1
+
+  IFS=',' read -r -a requested_platforms <<<"$requested"
+  for requested_platform in "${requested_platforms[@]}"; do
+    local found=0
+    IFS=',' read -r -a entries <<<"$supported"
+    for entry in "${entries[@]}"; do
+      entry="$(printf '%s' "$entry" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+      if [[ "$entry" == "$requested_platform" || "$entry" == "$requested_platform"/* ]]; then
+        found=1
+        break
+      fi
+    done
+    if [[ "$found" -ne 1 ]]; then
+      echo "Requested platform '${requested_platform}' is not supported by the active buildx builder." >&2
+      echo "Configure a multi-platform builder with QEMU/binfmt (for example docker-container driver) or a native ARM64 builder, then retry." >&2
+      return 1
+    fi
+  done
+}
+
 build_image() {
-  local version="$1" repository="$2" tag="$3" action="$4"
+  local version="$1" repository="$2" tag="$3" action="$4" platforms="$5"
   local image_name="${repository}/expressvpn:${tag}"
 
-  echo "Building ${tag} (trixie-slim on linux/amd64) - ${action}"
+  echo "Building ${tag} (trixie-slim on ${platforms}) - ${action}"
 
   local build_args=(
     --build-arg EXPRESSVPN_VERSION="$version"
     --build-arg DISTRIBUTION="trixie-slim"
-    --platform "linux/amd64"
+    --platform "$platforms"
     -t "$image_name"
   )
 
-  [[ "$action" == "push" ]] && build_args+=(--push) || build_args+=(--load)
+  if [[ "$action" == "push" ]]; then
+    build_args+=(--push)
+  else
+    build_args+=(--load)
+  fi
 
   docker buildx build "${build_args[@]}" .
 }
@@ -34,9 +114,39 @@ main() {
   [[ $# -lt 2 ]] && usage
 
   local version="$1" repository="$2" tag="${3:-latest}" action="${4:-load}"
-  build_image "$version" "$repository" "$tag" "$action"
+  local raw_platforms="${5:-${PLATFORMS:-}}"
 
-  [[ "$action" == "load" ]] && docker system prune -a -f --volumes
+  case "$action" in
+    load|push) ;;
+    *)
+      echo "Unsupported action '${action}'. Use 'load' or 'push'." >&2
+      exit 1
+      ;;
+  esac
+
+  if [[ -z "$raw_platforms" ]]; then
+    if [[ "$action" == "push" ]]; then
+      raw_platforms="linux/amd64,linux/arm64"
+    else
+      raw_platforms="$(host_platform)"
+    fi
+  fi
+
+  local platforms
+  platforms="$(normalize_platforms "$raw_platforms")"
+
+  if [[ "$action" == "load" && "$platforms" == *,* ]]; then
+    echo "Multiple platforms are not supported with 'load'. Use a single platform or action 'push'." >&2
+    exit 1
+  fi
+
+  check_builder_support "$platforms"
+
+  build_image "$version" "$repository" "$tag" "$action" "$platforms"
+
+  if [[ "$action" == "load" ]]; then
+    docker system prune -a -f --volumes
+  fi
 }
 
 main "$@"
