@@ -7,6 +7,7 @@ set -euo pipefail
 CONTROL_PORT="${CONTROL_PORT:-8000}"
 CONTROL_IP="${CONTROL_IP:-0.0.0.0}"
 AUTH_CONFIG="${AUTH_CONFIG:-/expressvpn/config.toml}"
+DESIRED_STATE_FILE="${DESIRED_STATE_FILE:-$(dirname "/tmp/expressvpn/reconnect-failure.flag")/desired-state.json}"
 
 declare -a ROLE_NAMES=()
 declare -a ROLE_AUTH_TYPES=()
@@ -23,6 +24,49 @@ AUTH_FAILURE_MESSAGE="Authentication required"
 
 log() {
     echo "[control-server] $*" >&2
+}
+
+write_desired_state() {
+    local connected="$1"
+    local target="$2"
+    local protocol="$3"
+    python3 - "$DESIRED_STATE_FILE" "$connected" "$target" "$protocol" <<'PY' || log "Failed to update desired state at $DESIRED_STATE_FILE"
+import json, os, sys, tempfile, time
+from pathlib import Path
+
+path = Path(sys.argv[1])
+connected_raw, target_raw, protocol_raw = sys.argv[2:5]
+state = {}
+if path.exists():
+    try:
+        loaded = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(loaded, dict):
+            state = loaded
+    except Exception:
+        state = {}
+if connected_raw in ("true", "false"):
+    state["desired_connected"] = connected_raw == "true"
+if target_raw:
+    state["target"] = target_raw
+if protocol_raw:
+    state["protocol"] = protocol_raw.lower()
+state["updated_at"] = round(time.time(), 3)
+path.parent.mkdir(parents=True, exist_ok=True)
+fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
+try:
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        json.dump(state, fh, sort_keys=True)
+        fh.write("\n")
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp_name, path)
+except Exception:
+    try:
+        os.unlink(tmp_name)
+    except OSError:
+        pass
+    raise
+PY
 }
 
 
@@ -453,6 +497,10 @@ connect_server() {
         last_output="$output"
     done < <(region_candidates "$server")
 
+    if [[ "$success" == "true" ]]; then
+        write_desired_state "true" "$resolved" ""
+    fi
+
     jq -n --arg success "$success" \
           --arg message "$last_output" \
           --arg server "$resolved" \
@@ -463,6 +511,7 @@ disconnect_vpn() {
     local output success="false"
     if output=$(expressvpnctl disconnect 2>&1); then
         success="true"
+        write_desired_state "false" "" ""
     fi
 
     jq -n --arg success "$success" \
@@ -503,6 +552,8 @@ update_vpn_settings() {
     local protocol region allow_lan
     local errors=()
     local applied=()
+    local desired_region=""
+    local desired_protocol=""
 
     UPDATE_STATUS_CODE="200 OK"
 
@@ -534,6 +585,7 @@ update_vpn_settings() {
         esac
         if expressvpnctl set protocol "$protocol" >/dev/null 2>&1; then
             applied+=("protocol")
+            desired_protocol="$protocol"
         else
             errors+=("protocol")
         fi
@@ -544,6 +596,7 @@ update_vpn_settings() {
         if resolved_region=$(set_region "$region"); then
             applied+=("region")
             region="$resolved_region"
+            desired_region="$resolved_region"
         else
             errors+=("region")
         fi
@@ -561,6 +614,10 @@ update_vpn_settings() {
         else
             errors+=("allow_lan")
         fi
+    fi
+
+    if [[ -n "$desired_region" || -n "$desired_protocol" ]]; then
+        write_desired_state "" "$desired_region" "$desired_protocol"
     fi
 
     local errors_json applied_json

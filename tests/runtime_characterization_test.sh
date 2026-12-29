@@ -705,25 +705,21 @@ expect_defect "F-03" "microsocks launched with -0 to scrub SOCKS credentials fro
   "start_socks_proxy omits -0, exposing -P password in process arguments" \
   check_f03_socks_argv_scrub
 
-# F-10(b): Initial wait_for_connection timeout should fail startup instead of enabling Network Lock.
-check_f10_initial_timeout_fails_and_skips_lock() {
-  reset_logs
-  mkdir -p "$tmp/fastsleep_bin"
-  cat >"$tmp/fastsleep_bin/sleep" <<'EOF'
-#!/usr/bin/env bash
-exit 0
-EOF
-  chmod +x "$tmp/fastsleep_bin/sleep"
-  set +e
-  PATH="$tmp/fastsleep_bin:$PATH" CODE="test-code" NETWORK="on" FAKE_CTL_CONNECTIONSTATE="Connecting" \
-    bash "$tmp/expressvpn/start.sh" true >"$tmp/f10b.out" 2>&1
-  local rc=$?
-  set -e
-  [[ "$rc" -ne 0 ]] && ! grep -Fxq "set networklock true" "$FAKE_CTL_LOG"
-}
-expect_defect "F-10" "initial connect timeout fails startup before enabling Network Lock" \
-  "wait_for_connection only logs timeout and configure_preferences still runs uname.sh setting networklock true" \
-  check_f10_initial_timeout_fails_and_skips_lock
+# F-10(b) fixed in E02 2.1: initial connect timeout fails startup before enabling Network Lock.
+reset_logs
+set +e
+CODE="test-code" NETWORK="on" FAKE_CTL_CONNECTIONSTATE="Connecting" CONNECT_TIMEOUT="0.2" \
+  bash "$tmp/expressvpn/start.sh" true >"$tmp/f10b.out" 2>&1
+rc=$?
+set -e
+if [[ "$rc" -ne 0 ]] \
+  && ! grep -Fxq "set networklock true" "$FAKE_CTL_LOG" \
+  && grep -Fq "suppressing Network Lock" "$tmp/f10b.out" \
+  && [[ -f "$tmp/tmp/expressvpn/reconnect-failure.flag" ]]; then
+  pass_case "initial connect timeout fails startup, suppresses Network Lock, and flags unhealthy"
+else
+  fail_case "initial connect timeout fails startup, suppresses Network Lock, and flags unhealthy" "rc=$rc"
+fi
 
 # F-10(e): DNS whitelist should allow both UDP/53 and TCP/53.
 check_f10_dns_whitelist_tcp() {

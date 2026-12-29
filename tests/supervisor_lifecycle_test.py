@@ -1,0 +1,812 @@
+#!/usr/bin/env python3
+"""Credential-free lifecycle tests for files/start.sh and files/supervisor.py.
+
+Uses a temporary sandbox with fake expressvpnctl/service/ip/iptables/microsocks/
+busybox/socat executables. Requires no account, credentials, TUN device, or
+external network.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from typing import Any
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+FILES_DIR = REPO_ROOT / "files"
+
+sys.path.insert(0, str(FILES_DIR))
+import supervisor  # noqa: E402
+
+
+def pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def wait_until(predicate: Any, timeout: float = 5.0, interval: float = 0.05) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        time.sleep(interval)
+    return predicate()
+
+
+def stage_sandbox(tmp_dir: Path) -> dict[str, Path]:
+    expressvpn_dir = tmp_dir / "expressvpn"
+    bin_dir = tmp_dir / "bin"
+    init_dir = tmp_dir / "etc/init.d"
+    net_dir = tmp_dir / "sys/class/net"
+    state_dir = tmp_dir / "tmp/expressvpn"
+    logs_dir = tmp_dir / "logs"
+
+    for path in (expressvpn_dir, bin_dir, init_dir, net_dir, state_dir, logs_dir):
+        path.mkdir(parents=True, exist_ok=True)
+
+    replacements = [
+        ("/tmp/expressvpn/reconnect-failure.flag", str(state_dir / "reconnect-failure.flag")),
+        ("/tmp/expressvpn-metrics.state", str(tmp_dir / "tmp/expressvpn-metrics.state")),
+        ("/tmp/expressvpn-metrics.lock", str(tmp_dir / "tmp/expressvpn-metrics.lock")),
+        ("/tmp/metrics-httpd.log", str(tmp_dir / "tmp/metrics-httpd.log")),
+        ("/tmp/metrics-socat.log", str(tmp_dir / "tmp/metrics-socat.log")),
+        ("/etc/init.d/expressvpn", str(init_dir / "expressvpn")),
+        ("/etc/resolv.conf", str(tmp_dir / "etc/resolv.conf")),
+        ("/sys/class/net", str(net_dir)),
+        ("/expressvpn", str(expressvpn_dir)),
+    ]
+    mapping = dict(replacements)
+    pattern = re.compile("|".join(re.escape(k) for k, _ in replacements))
+
+    for item in FILES_DIR.iterdir():
+        if item.is_file():
+            content = pattern.sub(lambda m: mapping[m.group(0)], item.read_text(encoding="utf-8"))
+            target = expressvpn_dir / item.name
+            target.write_text(content, encoding="utf-8")
+            target.chmod(item.stat().st_mode)
+
+    (tmp_dir / "etc/resolv.conf").write_text("nameserver 1.1.1.1\n", encoding="utf-8")
+    init_script = init_dir / "expressvpn-service"
+    init_script.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+    init_script.chmod(0o755)
+
+    # GNU-compatible stat wrapper on macOS for control-server.sh (-c %Y).
+    _write_exec(
+        bin_dir / "stat",
+        """#!/usr/bin/env bash
+if [[ "${1:-}" == "-c" && "${2:-}" == "%Y" && -n "${3:-}" ]]; then
+  python3 -c 'import os, sys; print(int(os.stat(sys.argv[1]).st_mtime))' "$3"
+  exit $?
+fi
+for candidate in /usr/bin/stat /bin/stat; do
+  [[ -x "$candidate" ]] && exec "$candidate" "$@"
+done
+exit 1
+""",
+    )
+
+    _write_exec(
+        bin_dir / "umount",
+        "#!/usr/bin/env bash\nexit 0\n",
+    )
+
+    _write_exec(
+        bin_dir / "uname",
+        """#!/usr/bin/env bash
+if [[ "${1:-}" == "-r" ]]; then
+  printf '%s\\n' "${FAKE_UNAME_R:-6.1.0}"
+  exit 0
+fi
+exec /usr/bin/uname "$@"
+""",
+    )
+
+    _write_exec(
+        bin_dir / "service",
+        """#!/usr/bin/env bash
+printf '%s\\n' "$*" >> "${FAKE_SERVICE_LOG:?}"
+if [[ "${2:-}" == "start" && -n "${FAKE_DAEMON_FAIL_FILE:-}" && -f "${FAKE_DAEMON_FAIL_FILE}" ]]; then
+  echo "daemon start failed" >&2
+  exit 1
+fi
+if [[ "${2:-}" == "start" && -n "${FAKE_DAEMON_CLEAR_ON_START:-}" && -n "${FAKE_DAEMON_DOWN_FILE:-}" ]]; then
+  rm -f "${FAKE_DAEMON_DOWN_FILE}"
+fi
+echo "expressvpn-service $*"
+""",
+    )
+
+    _write_exec(
+        bin_dir / "ip",
+        """#!/usr/bin/env bash
+printf '%s\\n' "$*" >> "${FAKE_IP_LOG:?}"
+if [[ "${1:-}" == "route" && "${2:-}" == "show" && "${3:-}" == "default" ]]; then
+  printf 'default via 172.17.0.1 dev eth0\\n'
+fi
+exit 0
+""",
+    )
+
+    _write_exec(
+        bin_dir / "iptables",
+        """#!/usr/bin/env bash
+printf '%s\\n' "$*" >> "${FAKE_IPTABLES_LOG:?}"
+exit 0
+""",
+    )
+
+    _write_exec(
+        bin_dir / "expressvpnctl",
+        """#!/usr/bin/env bash
+printf '%s\\n' "$*" >> "${FAKE_CTL_LOG:?}"
+case "${1:-}" in --timeout) shift 2 ;; esac
+case "${1:-}" in
+  status)
+    if [[ -n "${FAKE_DAEMON_DOWN_FILE:-}" && -f "${FAKE_DAEMON_DOWN_FILE}" ]]; then
+      exit 1
+    fi
+    echo "Connected to smart"
+    ;;
+  login)
+    exit 0
+    ;;
+  background)
+    exit 0
+    ;;
+  connect)
+    target="${2:-smart}"
+    if [[ -n "${FAKE_CONNECT_FAIL_FILE:-}" && -f "${FAKE_CONNECT_FAIL_FILE}" ]]; then
+      echo "connect failed" >&2
+      exit 1
+    fi
+    if [[ -n "${FAKE_CTL_CONNECT_SET_CONNECTED:-}" && "${FAKE_CTL_CONNECT_SET_CONNECTED}" == "1" ]]; then
+      printf 'Connected\\n' > "${FAKE_CTL_STATE_FILE:?}"
+      mkdir -p "${FAKE_TUN_DIR:?}"
+    fi
+    printf 'Connected to %s\\n' "$target"
+    ;;
+  disconnect)
+    if [[ "${FAKE_DISCONNECT_SETS_STATE:-0}" == "1" && -n "${FAKE_CTL_STATE_FILE:-}" ]]; then
+      printf 'Disconnected\\n' > "${FAKE_CTL_STATE_FILE}"
+    fi
+    echo "Disconnected"
+    ;;
+  set)
+    exit 0
+    ;;
+  get)
+    case "${2:-}" in
+      connectionstate)
+        if [[ -n "${FAKE_CTL_STATE_FILE:-}" && -f "${FAKE_CTL_STATE_FILE}" ]]; then
+          cat "${FAKE_CTL_STATE_FILE}"
+        else
+          printf '%s\\n' "${FAKE_CTL_CONNECTIONSTATE:-Connected}"
+        fi
+        ;;
+      smart) printf '' ;;
+      region) printf 'germany-frankfurt-1\\n' ;;
+      protocol) printf 'lightwayudp\\n' ;;
+      allowlan) printf 'true\\n' ;;
+      vpnip) printf '10.8.0.2\\n' ;;
+      regions) printf 'smart\\ngermany-frankfurt-1\\nusa-new-york-1\\njapan-tokyo-1\\n' ;;
+    esac
+    ;;
+esac
+""",
+    )
+
+    _write_exec(
+        bin_dir / "microsocks",
+        """#!/usr/bin/env bash
+count_file="${FAKE_SOCKS_COUNT_FILE:-}"
+if [[ -n "$count_file" ]]; then
+  count=0
+  [[ -f "$count_file" ]] && count=$(cat "$count_file")
+  count=$((count + 1))
+  printf '%s' "$count" > "$count_file"
+fi
+pid_file="${FAKE_SOCKS_PID_FILE:-}"
+[[ -n "$pid_file" ]] && printf '%s\\n' "$$" > "$pid_file"
+if [[ -n "${FAKE_SOCKS_FAIL_UNTIL:-}" && -n "$count_file" && "$count" -le "${FAKE_SOCKS_FAIL_UNTIL}" ]]; then
+  echo "simulated microsocks crash #$count" >&2
+  exit 17
+fi
+trap 'exit 0' TERM INT
+while true; do sleep 0.1; done
+""",
+    )
+
+    _write_exec(
+        bin_dir / "busybox",
+        """#!/usr/bin/env bash
+printf '%s\\n' "$*" >> "${FAKE_BUSYBOX_LOG:?}"
+if [[ "${FAKE_BUSYBOX_FAIL:-0}" == "1" ]]; then
+  echo "bind: Permission denied" >&2
+  exit 1
+fi
+[[ -n "${FAKE_METRICS_PID_FILE:-}" ]] && printf '%s\\n' "$$" > "${FAKE_METRICS_PID_FILE}"
+trap 'exit 0' TERM INT
+while true; do sleep 0.1; done
+""",
+    )
+
+    _write_exec(
+        bin_dir / "socat",
+        """#!/usr/bin/env bash
+printf '%s\\n' "$*" >> "${FAKE_SOCAT_LOG:?}"
+if [[ "${FAKE_SOCAT_FAIL:-0}" == "1" ]]; then
+  echo "socat failed" >&2
+  exit 1
+fi
+[[ -n "${FAKE_METRICS_PID_FILE:-}" ]] && printf '%s\\n' "$$" > "${FAKE_METRICS_PID_FILE}"
+trap 'exit 0' TERM INT
+while true; do sleep 0.1; done
+""",
+    )
+
+    return {
+        "tmp": tmp_dir,
+        "expressvpn": expressvpn_dir,
+        "bin": bin_dir,
+        "state_dir": state_dir,
+        "tun_dir": net_dir / "tun0",
+        "logs": logs_dir,
+        "failure_flag": state_dir / "reconnect-failure.flag",
+        "desired_state": state_dir / "desired-state.json",
+        "health_file": state_dir / "service-health.json",
+        "pid_file": state_dir / "supervisor.pid",
+        "ctl_log": logs_dir / "ctl.log",
+        "service_log": logs_dir / "service.log",
+        "ip_log": logs_dir / "ip.log",
+        "iptables_log": logs_dir / "iptables.log",
+        "busybox_log": logs_dir / "busybox.log",
+        "socat_log": logs_dir / "socat.log",
+    }
+
+
+def _write_exec(path: Path, content: str) -> None:
+    path.write_text(content, encoding="utf-8")
+    path.chmod(0o755)
+
+
+def base_env(sb: dict[str, Path], **extra: str) -> dict[str, str]:
+    env = os.environ.copy()
+    env.update(
+        {
+            "PATH": f"{sb['bin']}:{env.get('PATH', '/usr/bin:/bin')}",
+            "CODE": "dummy-activation-secret-xyz",
+            "SERVER": "smart",
+            "PROTOCOL": "lightwayudp",
+            "NETWORK": "on",
+            "ALLOW_LAN": "true",
+            "SOCKS": "off",
+            "CONTROL_SERVER": "off",
+            "METRICS_PROMETHEUS": "off",
+            "CONNECTION_CHECK_INTERVAL": "0.2",
+            "CONNECT_TIMEOUT": "0.5",
+            "CONNECT_POLL_INTERVAL": "0.05",
+            "RECONNECT_FAILURE_THRESHOLD": "2",
+            "SERVICE_RESTART_BACKOFF_BASE": "0.1",
+            "SERVICE_RESTART_MAX_BACKOFF": "0.3",
+            "SERVICE_FAILURE_THRESHOLD": "2",
+            "SHUTDOWN_TIMEOUT": "2.0",
+            "FAKE_CTL_LOG": str(sb["ctl_log"]),
+            "FAKE_SERVICE_LOG": str(sb["service_log"]),
+            "FAKE_IP_LOG": str(sb["ip_log"]),
+            "FAKE_IPTABLES_LOG": str(sb["iptables_log"]),
+            "FAKE_BUSYBOX_LOG": str(sb["busybox_log"]),
+            "FAKE_SOCAT_LOG": str(sb["socat_log"]),
+            "FAKE_TUN_DIR": str(sb["tun_dir"]),
+        }
+    )
+    env.update(extra)
+    return env
+
+
+class SupervisorLifecycleTests(unittest.TestCase):
+    def test_region_normalization_and_candidates(self) -> None:
+        self.assertEqual(supervisor.normalize_region("  USA_New  York "), "usa-new-york")
+        self.assertEqual(supervisor.normalize_region("   "), "smart")
+        self.assertEqual(supervisor.region_candidates("smart"), ["smart"])
+        self.assertEqual(supervisor.region_candidates("USA New York"), ["usa-new-york", "usa-new-york-1"])
+        self.assertEqual(supervisor.region_candidates("germany-frankfurt-1"), ["germany-frankfurt-1"])
+
+    def test_entrypoint_missing_ctl_and_empty_code(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="evpn-life-") as td:
+            sb = stage_sandbox(Path(td))
+            res_no_ctl = subprocess.run(
+                ["bash", str(sb["expressvpn"] / "start.sh")],
+                env={"PATH": "/usr/bin:/bin", "HOME": td},
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(res_no_ctl.returncode, 1)
+            self.assertIn("expressvpnctl not found", res_no_ctl.stdout)
+
+            res_no_code = subprocess.run(
+                ["bash", str(sb["expressvpn"] / "start.sh")],
+                env=base_env(sb, CODE=""),
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(res_no_code.returncode, 1)
+            self.assertIn("Activation code is required", res_no_code.stdout)
+            self.assertFalse(sb["pid_file"].exists())
+
+    def test_initial_connection_timeout_suppresses_network_lock_and_cleans_child(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="evpn-life-") as td:
+            sb = stage_sandbox(Path(td))
+            metrics_pid_file = sb["tmp"] / "metrics.pid"
+            env = base_env(
+                sb,
+                NETWORK="on",
+                METRICS_PROMETHEUS="on",
+                METRICS_PORT="19797",
+                CONNECT_TIMEOUT="0.25",
+                CONNECT_POLL_INTERVAL="0.05",
+                FAKE_CTL_CONNECTIONSTATE="Connecting",
+                FAKE_METRICS_PID_FILE=str(metrics_pid_file),
+            )
+            res = subprocess.run(
+                ["bash", str(sb["expressvpn"] / "start.sh")],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(res.returncode, 1, msg=res.stdout + res.stderr)
+            self.assertIn("Timed out waiting for VPN connection", res.stdout)
+            self.assertIn("suppressing Network Lock", res.stdout)
+            self.assertNotIn("dummy-activation-secret-xyz", res.stdout + res.stderr)
+
+            ctl_lines = sb["ctl_log"].read_text(encoding="utf-8").splitlines()
+            self.assertIn("set networklock false", ctl_lines)
+            self.assertNotIn("set networklock true", ctl_lines)
+            self.assertNotIn("set autoconnect true", ctl_lines)
+
+            self.assertTrue(sb["failure_flag"].exists())
+            health = json.loads(sb["health_file"].read_text(encoding="utf-8"))
+            self.assertFalse(health["healthy"])
+            self.assertFalse(health["vpn"]["connected"])
+            if metrics_pid_file.exists():
+                metrics_pid = int(metrics_pid_file.read_text().strip())
+                self.assertTrue(wait_until(lambda: not pid_alive(metrics_pid), timeout=3.0))
+
+    def test_socks_crash_detected_restarted_with_backoff_and_recovers(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="evpn-life-") as td:
+            sb = stage_sandbox(Path(td))
+            sb["tun_dir"].mkdir(parents=True, exist_ok=True)
+            socks_count = sb["tmp"] / "socks.count"
+            env = base_env(
+                sb,
+                SOCKS="on",
+                SOCKS_USER="alice",
+                SOCKS_PASS="super-secret-socks-pw",
+                FAKE_SOCKS_COUNT_FILE=str(socks_count),
+                FAKE_SOCKS_FAIL_UNTIL="2",
+            )
+            proc = subprocess.Popen(
+                ["bash", str(sb["expressvpn"] / "start.sh")],
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            try:
+                recovered = wait_until(
+                    lambda: sb["health_file"].exists()
+                    and json.loads(sb["health_file"].read_text())["services"]["socks"]["restarts"] >= 2
+                    and json.loads(sb["health_file"].read_text())["services"]["socks"]["running"] is True,
+                    timeout=6.0,
+                )
+                self.assertTrue(recovered, "expected microsocks to restart twice and stabilize")
+                health = json.loads(sb["health_file"].read_text())
+                self.assertEqual(health["services"]["socks"]["restarts"], 2)
+                self.assertTrue(health["services"]["socks"]["running"])
+                self.assertEqual(health["services"]["socks"]["last_exit_code"], 17)
+            finally:
+                proc.send_signal(signal.SIGTERM)
+                out, err = proc.communicate(timeout=5)
+
+            self.assertEqual(proc.returncode, 0, msg=out + err)
+            self.assertIn("Service socks exited unexpectedly (code 17", out)
+            self.assertIn("Restarted service socks", out)
+            self.assertNotIn("super-secret-socks-pw", out + err)
+
+    def test_control_server_repeated_failure_marks_unhealthy(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="evpn-life-") as td:
+            sb = stage_sandbox(Path(td))
+            sb["tun_dir"].mkdir(parents=True, exist_ok=True)
+            # Replace control-server.sh with a stub that always fails immediately.
+            ctrl = sb["expressvpn"] / "control-server.sh"
+            ctrl.write_text("#!/usr/bin/env bash\necho ctrl-boom >&2\nexit 23\n", encoding="utf-8")
+            ctrl.chmod(0o755)
+            env = base_env(sb, CONTROL_SERVER="on", SERVICE_FAILURE_THRESHOLD="2")
+            proc = subprocess.Popen(
+                ["bash", str(sb["expressvpn"] / "start.sh")],
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            try:
+                flagged = wait_until(
+                    lambda: sb["health_file"].exists()
+                    and json.loads(sb["health_file"].read_text())["services"]["control_server"]["consecutive_failures"] >= 2
+                    and json.loads(sb["health_file"].read_text())["services"]["control_server"]["healthy"] is False,
+                    timeout=6.0,
+                )
+                self.assertTrue(flagged, "expected control_server to be marked unhealthy")
+                health = json.loads(sb["health_file"].read_text())
+                self.assertFalse(health["healthy"])
+                self.assertFalse(health["services"]["control_server"]["healthy"])
+                self.assertEqual(health["services"]["control_server"]["last_exit_code"], 23)
+            finally:
+                proc.send_signal(signal.SIGTERM)
+                out, err = proc.communicate(timeout=5)
+
+            self.assertEqual(proc.returncode, 0, msg=out + err)
+            self.assertIn("Service control_server exited unexpectedly (code 23", out)
+            self.assertIn("Service control_server exceeded failure threshold", out)
+
+    def test_metrics_fallback_and_failure_marks_unhealthy(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="evpn-life-") as td:
+            sb = stage_sandbox(Path(td))
+            sb["tun_dir"].mkdir(parents=True, exist_ok=True)
+            env = base_env(
+                sb,
+                METRICS_PROMETHEUS="on",
+                METRICS_PORT="19798",
+                FAKE_BUSYBOX_FAIL="1",
+                FAKE_SOCAT_FAIL="1",
+                SERVICE_FAILURE_THRESHOLD="2",
+            )
+            proc = subprocess.Popen(
+                ["bash", str(sb["expressvpn"] / "start.sh")],
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            try:
+                flagged = wait_until(
+                    lambda: sb["health_file"].exists()
+                    and json.loads(sb["health_file"].read_text())["services"]["metrics"]["healthy"] is False,
+                    timeout=6.0,
+                )
+                self.assertTrue(flagged, "expected failed metrics exporter + fallback to be unhealthy")
+                health = json.loads(sb["health_file"].read_text())
+                self.assertFalse(health["healthy"])
+                self.assertTrue(sb["socat_log"].exists() and sb["socat_log"].read_text().strip())
+            finally:
+                proc.send_signal(signal.SIGTERM)
+                out, err = proc.communicate(timeout=5)
+
+            self.assertEqual(proc.returncode, 0, msg=out + err)
+            self.assertIn("Metrics exporter failed to start", out)
+            self.assertIn("Starting metrics fallback server", out)
+
+    def test_daemon_failure_is_logged_and_restarted(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="evpn-life-") as td:
+            sb = stage_sandbox(Path(td))
+            sb["tun_dir"].mkdir(parents=True, exist_ok=True)
+            daemon_down = sb["tmp"] / "daemon.down"
+            env = base_env(
+                sb,
+                FAKE_DAEMON_DOWN_FILE=str(daemon_down),
+                FAKE_DAEMON_CLEAR_ON_START="1",
+            )
+            proc = subprocess.Popen(
+                ["bash", str(sb["expressvpn"] / "start.sh")],
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            try:
+                self.assertTrue(wait_until(lambda: sb["health_file"].exists(), timeout=5.0))
+                daemon_down.touch()
+                self.assertTrue(
+                    wait_until(
+                        lambda: sb["health_file"].exists()
+                        and json.loads(sb["health_file"].read_text())["services"]["vpn_daemon"]["restarts"] >= 1
+                        and json.loads(sb["health_file"].read_text())["services"]["vpn_daemon"]["running"] is True,
+                        timeout=6.0,
+                    )
+                )
+            finally:
+                proc.send_signal(signal.SIGTERM)
+                out, err = proc.communicate(timeout=5)
+
+            self.assertEqual(proc.returncode, 0, msg=out + err)
+            self.assertIn("VPN daemon check failed; attempting recovery.", out)
+            self.assertIn("Restarted VPN daemon service", out)
+
+    def test_control_api_desired_state_disconnect_settings_and_reconnect_target(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="evpn-life-") as td:
+            sb = stage_sandbox(Path(td))
+            sb["tun_dir"].mkdir(parents=True, exist_ok=True)
+            state_file = sb["tmp"] / "ctl_state"
+            state_file.write_text("Connected\n", encoding="utf-8")
+            auth_toml = sb["tmp"] / "config.toml"
+            auth_toml.write_text(
+                '[[roles]]\nname = "admin"\nroutes = ["*"]\nauth = "basic"\n'
+                'username = "admin"\npassword = "pw"\n',
+                encoding="utf-8",
+            )
+            env = base_env(
+                sb,
+                SERVER="smart",
+                AUTH_CONFIG=str(auth_toml),
+                DESIRED_STATE_FILE=str(sb["desired_state"]),
+                FAKE_CTL_STATE_FILE=str(state_file),
+                FAKE_CTL_CONNECT_SET_CONNECTED="1",
+                FAKE_DISCONNECT_SETS_STATE="1",
+                CONNECTION_CHECK_INTERVAL="0.2",
+            )
+            proc = subprocess.Popen(
+                ["bash", str(sb["expressvpn"] / "start.sh")],
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            try:
+                self.assertTrue(wait_until(lambda: sb["desired_state"].exists(), timeout=5.0))
+                initial_ds = json.loads(sb["desired_state"].read_text())
+                self.assertTrue(initial_ds["desired_connected"])
+                self.assertEqual(initial_ds["target"], "smart")
+
+                # Invoke staged control-server.sh --handle for POST /v1/disconnect.
+                req_disc = (
+                    "POST /v1/disconnect HTTP/1.1\r\n"
+                    "Host: localhost\r\n"
+                    "Authorization: Basic YWRtaW46cHc=\r\n"
+                    "Content-Length: 0\r\n\r\n"
+                )
+                disc_res = subprocess.run(
+                    ["bash", str(sb["expressvpn"] / "control-server.sh"), "--handle"],
+                    input=req_disc,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                )
+                self.assertIn("200 OK", disc_res.stdout)
+                self.assertFalse(json.loads(sb["desired_state"].read_text())["desired_connected"])
+
+                # Simulate tun0 gone while disconnected; supervisor must NOT reconnect.
+                sb["tun_dir"].rmdir()
+                sb["ctl_log"].write_text("", encoding="utf-8")
+                time.sleep(0.7)
+                ctl_after_disc = sb["ctl_log"].read_text(encoding="utf-8")
+                self.assertNotIn("connect ", ctl_after_disc)
+                self.assertFalse(sb["failure_flag"].exists())
+
+                # Update region & protocol via POST /v1/vpn/settings while still disconnected.
+                settings_body = '{"region":"usa new york","protocol":"wireguard"}'
+                req_settings = (
+                    "POST /v1/vpn/settings HTTP/1.1\r\n"
+                    "Host: localhost\r\n"
+                    "Authorization: Basic YWRtaW46cHc=\r\n"
+                    f"Content-Length: {len(settings_body)}\r\n\r\n"
+                    f"{settings_body}"
+                )
+                set_res = subprocess.run(
+                    ["bash", str(sb["expressvpn"] / "control-server.sh"), "--handle"],
+                    input=req_settings,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                )
+                self.assertIn("200 OK", set_res.stdout)
+                ds_after_set = json.loads(sb["desired_state"].read_text())
+                self.assertFalse(ds_after_set["desired_connected"])
+                self.assertEqual(ds_after_set["target"], "usa-new-york")
+                self.assertEqual(ds_after_set["protocol"], "wireguard")
+
+                # Connect to a new target via POST /v1/connect.
+                conn_body = '{"server":"japan tokyo"}'
+                req_conn = (
+                    "POST /v1/connect HTTP/1.1\r\n"
+                    "Host: localhost\r\n"
+                    "Authorization: Basic YWRtaW46cHc=\r\n"
+                    f"Content-Length: {len(conn_body)}\r\n\r\n"
+                    f"{conn_body}"
+                )
+                conn_res = subprocess.run(
+                    ["bash", str(sb["expressvpn"] / "control-server.sh"), "--handle"],
+                    input=req_conn,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                )
+                self.assertIn("200 OK", conn_res.stdout)
+                ds_after_conn = json.loads(sb["desired_state"].read_text())
+                self.assertTrue(ds_after_conn["desired_connected"])
+                self.assertEqual(ds_after_conn["target"], "japan-tokyo")
+
+                # Simulate VPN loss; supervisor must reconnect to japan-tokyo, not smart.
+                sb["ctl_log"].write_text("", encoding="utf-8")
+                state_file.write_text("Disconnected\n", encoding="utf-8")
+                self.assertTrue(
+                    wait_until(
+                        lambda: "connect japan-tokyo" in sb["ctl_log"].read_text(encoding="utf-8"),
+                        timeout=4.0,
+                    )
+                )
+                self.assertNotIn("connect smart", sb["ctl_log"].read_text(encoding="utf-8"))
+
+                # Corrupt desired state must not crash supervisor.
+                sb["desired_state"].write_text("{bad-json", encoding="utf-8")
+                time.sleep(0.4)
+                self.assertIsNone(proc.poll())
+            finally:
+                proc.send_signal(signal.SIGTERM)
+                out, err = proc.communicate(timeout=5)
+
+            self.assertEqual(proc.returncode, 0, msg=out + err)
+            self.assertIn("Desired VPN state updated via control API: disconnected.", out)
+            self.assertIn("Desired VPN target updated via control API: japan-tokyo.", out)
+            self.assertIn("Desired VPN protocol updated via control API: wireguard.", out)
+
+    def test_failure_flag_set_at_threshold_and_cleared_only_on_connected_recovery(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="evpn-life-") as td:
+            sb = stage_sandbox(Path(td))
+            sb["tun_dir"].mkdir(parents=True, exist_ok=True)
+            state_file = sb["tmp"] / "ctl_state"
+            state_file.write_text("Connected\n", encoding="utf-8")
+            fail_file = sb["tmp"] / "connect.fail"
+            env = base_env(
+                sb,
+                FAKE_CTL_STATE_FILE=str(state_file),
+                FAKE_CONNECT_FAIL_FILE=str(fail_file),
+                RECONNECT_FAILURE_THRESHOLD="2",
+                CONNECTION_CHECK_INTERVAL="0.15",
+                CONNECT_TIMEOUT="0.2",
+                CONNECT_POLL_INTERVAL="0.05",
+            )
+            proc = subprocess.Popen(
+                ["bash", str(sb["expressvpn"] / "start.sh")],
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            try:
+                self.assertTrue(wait_until(lambda: sb["health_file"].exists(), timeout=5.0))
+                fail_file.touch()
+                state_file.write_text("Disconnected\n", encoding="utf-8")
+                self.assertTrue(wait_until(lambda: sb["failure_flag"].exists(), timeout=4.0))
+                health = json.loads(sb["health_file"].read_text())
+                self.assertFalse(health["healthy"])
+
+                # connect succeeds, but connectionstate remains Disconnected -> flag must stay set.
+                fail_file.unlink()
+                time.sleep(0.5)
+                self.assertTrue(sb["failure_flag"].exists())
+
+                # Once Connected and tun0 exists, flag clears.
+                state_file.write_text("Connected\n", encoding="utf-8")
+                sb["tun_dir"].mkdir(parents=True, exist_ok=True)
+                self.assertTrue(wait_until(lambda: not sb["failure_flag"].exists(), timeout=4.0))
+                self.assertTrue(json.loads(sb["health_file"].read_text())["healthy"])
+            finally:
+                proc.send_signal(signal.SIGTERM)
+                out, err = proc.communicate(timeout=5)
+
+            self.assertEqual(proc.returncode, 0, msg=out + err)
+
+    def test_sigterm_and_sigint_stop_children_and_cleanup_state(self) -> None:
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            with self.subTest(signal=sig.name):
+                with tempfile.TemporaryDirectory(prefix="evpn-life-") as td:
+                    sb = stage_sandbox(Path(td))
+                    sb["tun_dir"].mkdir(parents=True, exist_ok=True)
+                    socks_pid_file = sb["tmp"] / "socks.pid"
+                    metrics_pid_file = sb["tmp"] / "metrics.pid"
+                    ctrl_pid_file = sb["tmp"] / "ctrl.pid"
+                    ctrl = sb["expressvpn"] / "control-server.sh"
+                    ctrl.write_text(
+                        f"#!/usr/bin/env bash\nprintf '%s\\n' \"$$\" > '{ctrl_pid_file}'\n"
+                        "trap 'exit 0' TERM INT\nwhile true; do sleep 0.1; done\n",
+                        encoding="utf-8",
+                    )
+                    ctrl.chmod(0o755)
+                    env = base_env(
+                        sb,
+                        SOCKS="on",
+                        METRICS_PROMETHEUS="on",
+                        METRICS_PORT="19799",
+                        CONTROL_SERVER="on",
+                        FAKE_SOCKS_PID_FILE=str(socks_pid_file),
+                        FAKE_METRICS_PID_FILE=str(metrics_pid_file),
+                    )
+                    proc = subprocess.Popen(
+                        ["bash", str(sb["expressvpn"] / "start.sh")],
+                        env=env,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        text=True,
+                    )
+                    self.assertTrue(
+                        wait_until(
+                            lambda: socks_pid_file.exists()
+                            and metrics_pid_file.exists()
+                            and ctrl_pid_file.exists()
+                            and sb["pid_file"].exists()
+                            and sb["health_file"].exists()
+                            and sb["desired_state"].exists(),
+                            timeout=6.0,
+                        )
+                    )
+                    sb["failure_flag"].touch()
+                    child_pids = [
+                        int(socks_pid_file.read_text().strip()),
+                        int(metrics_pid_file.read_text().strip()),
+                        int(ctrl_pid_file.read_text().strip()),
+                    ]
+                    t0 = time.monotonic()
+                    proc.send_signal(sig)
+                    out, err = proc.communicate(timeout=5)
+                    elapsed = time.monotonic() - t0
+
+                    self.assertEqual(proc.returncode, 0, msg=out + err)
+                    self.assertLess(elapsed, 3.0)
+                    self.assertIn(f"Received {sig.name}; shutting down supervisor and child services.", out)
+                    for cpid in child_pids:
+                        self.assertTrue(wait_until(lambda p=cpid: not pid_alive(p), timeout=2.0))
+                    self.assertFalse(sb["pid_file"].exists())
+                    self.assertFalse(sb["health_file"].exists())
+                    self.assertFalse(sb["desired_state"].exists())
+                    self.assertFalse(sb["failure_flag"].exists())
+
+    def test_sigterm_during_initial_connect_exits_cleanly_without_network_lock(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="evpn-life-") as td:
+            sb = stage_sandbox(Path(td))
+            env = base_env(
+                sb,
+                NETWORK="on",
+                CONNECT_TIMEOUT="10.0",
+                CONNECT_POLL_INTERVAL="0.1",
+                FAKE_CTL_CONNECTIONSTATE="Connecting",
+            )
+            proc = subprocess.Popen(
+                ["bash", str(sb["expressvpn"] / "start.sh")],
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            self.assertTrue(
+                wait_until(lambda: sb["ctl_log"].exists() and "connect smart" in sb["ctl_log"].read_text(), timeout=5.0)
+            )
+            proc.send_signal(signal.SIGTERM)
+            out, err = proc.communicate(timeout=5)
+            self.assertEqual(proc.returncode, 0, msg=out + err)
+            self.assertNotIn("set networklock true", sb["ctl_log"].read_text(encoding="utf-8"))
+            self.assertFalse(sb["failure_flag"].exists())
+            self.assertFalse(sb["pid_file"].exists())
+
+
+if __name__ == "__main__":
+    unittest.main()
