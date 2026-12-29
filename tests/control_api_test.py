@@ -1037,7 +1037,11 @@ esac
             self.assertEqual(status, 502, msg=data)
             self.assertIs(data.get("success"), False)
             self.assertTrue(data.get("message"))
-            self.assertEqual(sb["desired_state"].read_text(encoding="utf-8"), initial_state)
+            # Disconnect persists desired_connected=false before invoking ctl so reconnects stay paused on CLI failure.
+            after_disconnect_fail = json.loads(sb["desired_state"].read_text(encoding="utf-8"))
+            self.assertIs(after_disconnect_fail.get("desired_connected"), False)
+            self.assertEqual(after_disconnect_fail.get("protocol"), "lightwayudp")
+            self.assertEqual(after_disconnect_fail.get("target"), "germany-frankfurt-1")
         finally:
             td.cleanup()
 
