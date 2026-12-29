@@ -1050,9 +1050,14 @@ while true; do sleep 0.1; done
                 self.assertTrue(wait_until(lambda: sb["health_file"].exists(), timeout=5.0))
                 fail_file.touch()
                 state_file.write_text("Disconnected\n", encoding="utf-8")
-                self.assertTrue(wait_until(lambda: sb["failure_flag"].exists(), timeout=4.0))
-                health = json.loads(sb["health_file"].read_text())
-                self.assertFalse(health["healthy"])
+                self.assertTrue(
+                    wait_until(
+                        lambda: sb["failure_flag"].exists()
+                        and sb["health_file"].exists()
+                        and json.loads(sb["health_file"].read_text(encoding="utf-8"))["healthy"] is False,
+                        timeout=4.0,
+                    )
+                )
 
                 # connect succeeds, but connectionstate remains Disconnected -> flag must stay set.
                 fail_file.unlink()
@@ -1062,8 +1067,14 @@ while true; do sleep 0.1; done
                 # Once Connected and tun0 exists, flag clears.
                 state_file.write_text("Connected\n", encoding="utf-8")
                 sb["tun_dir"].mkdir(parents=True, exist_ok=True)
-                self.assertTrue(wait_until(lambda: not sb["failure_flag"].exists(), timeout=4.0))
-                self.assertTrue(json.loads(sb["health_file"].read_text())["healthy"])
+                self.assertTrue(
+                    wait_until(
+                        lambda: not sb["failure_flag"].exists()
+                        and sb["health_file"].exists()
+                        and json.loads(sb["health_file"].read_text(encoding="utf-8"))["healthy"] is True,
+                        timeout=4.0,
+                    )
+                )
             finally:
                 proc.send_signal(signal.SIGTERM)
                 out, err = proc.communicate(timeout=5)
