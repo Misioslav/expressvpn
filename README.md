@@ -261,7 +261,7 @@ All three rule sets are reapplied after reconnects without creating duplicate ip
 
 - **IPv4 DNS whitelist only:** `WHITELIST_DNS` manages IPv4 `iptables` rules only (UDP/TCP port 53). IPv6 DNS whitelisting is not managed or guaranteed, and this runtime does not configure `ip6tables`.
 - **Shared network namespace resolver requirement:** dependent containers using `--net=container:expressvpn` or `network_mode: service:expressvpn` share this container's network namespace, not its `/etc/resolv.conf` lifecycle. They must be configured to use this container's resolver from `/etc/resolv.conf` after the VPN connects.
-- **IPv6 leak-protection boundary:** this image makes no IPv6 leak-protection guarantee beyond the ExpressVPN daemon's own behavior and the host/container network configuration. If IPv6 is enabled on your host or Docker network, verify IPv6 egress and DNS behavior manually (see [`docs/live-acceptance.md`](docs/live-acceptance.md)) or disable IPv6 on the container network.
+- **IPv6 leak-protection boundary:** this image makes no IPv6 leak-protection guarantee beyond the ExpressVPN daemon's own behavior and the host/container network configuration. If IPv6 is enabled on your host or Docker network, verify IPv6 egress and DNS behavior manually or disable IPv6 on the container network.
 
 ## SOCKS5 proxy
 
@@ -527,7 +527,7 @@ The supervisor logs a hint and falls back to the `socat` metrics server. If bind
 
 ## Building
 
-Supported platforms are `linux/amd64` and `linux/arm64` (64-bit ARM only; 32-bit ARM is not supported because upstream ExpressVPN and `cloudflare-speed-cli` payloads do not provide those builds). See [`docs/provenance.md`](docs/provenance.md) for pinned versions, commit SHAs and checksums, and [`docs/decisions/2026-12-29-runtime-modernization-decision.md`](docs/decisions/2026-12-29-runtime-modernization-decision.md) for the Python 3 standard-library runtime decision.
+Supported platforms are `linux/amd64` and `linux/arm64` (64-bit ARM only; 32-bit ARM is not supported because upstream ExpressVPN and `cloudflare-speed-cli` payloads do not provide those builds). Pinned upstream versions, commit SHAs and checksums are defined in `Dockerfile` and verified by `tests/provenance_test.sh`.
 
 `expressbuild.sh` loads one image for the host architecture by default:
 
@@ -580,7 +580,7 @@ bash scripts/smoke-test.sh local/expressvpn:arm64 linux/arm64
 
 `scripts/smoke-test.sh <image> <platform> [expressvpn-version]` verifies architecture, ELF machine types, pinned binaries, shared libraries, shell syntax, ExpressVPN service startup and the expected version. It does not need an ExpressVPN account, credentials or `/dev/net/tun`. CI runs it on `linux/amd64` (`ubuntu-latest`) and `linux/arm64` (`ubuntu-24.04-arm`); if the native ARM64 runner is unavailable, enable QEMU (`docker/setup-qemu-action@v3` with `platforms: arm64`) before the same build and smoke-test commands.
 
-Automated CI tests are credential-free. Manual end-to-end verification on a real host with an ExpressVPN account and TUN device is described in [`docs/live-acceptance.md`](docs/live-acceptance.md).
+Automated CI tests are credential-free. Manual end-to-end verification requires a real host with an ExpressVPN account, `/dev/net/tun`, and `NET_ADMIN`.
 
 Run the local runtime test suites with:
 

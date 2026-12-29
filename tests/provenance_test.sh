@@ -3,7 +3,6 @@ set -euo pipefail
 
 repo_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 dockerfile="$repo_root/Dockerfile"
-provenance_doc="$repo_root/docs/provenance.md"
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
@@ -47,8 +46,7 @@ verify_sha256_stdin() {
 
 # 1. Required files exist.
 [[ -f "$dockerfile" ]] || fail "Dockerfile exists"
-[[ -f "$provenance_doc" ]] || fail "docs/provenance.md exists"
-pass "Dockerfile and docs/provenance.md exist"
+pass "Dockerfile exists"
 
 # 2. Forbid unpinned git clone and piped remote install scripts.
 if grep -Eq 'git[[:space:]]+clone' "$dockerfile"; then
@@ -104,19 +102,7 @@ grep -Fxq 'HEALTHCHECK --start-period=30s --timeout=10s --interval=2m --retries=
   || fail "Dockerfile must preserve HEALTHCHECK"
 pass "Dockerfile preserves ENTRYPOINT and HEALTHCHECK"
 
-# 6. Ensure docs/provenance.md matches every pinned value in Dockerfile.
-for expected in \
-  "$microsocks_commit" \
-  "$microsocks_sha256" \
-  "$cf_version" \
-  "$cf_sha256_amd64" \
-  "$cf_sha256_arm64" \
-  "$expressvpn_version"; do
-  grep -Fq "$expected" "$provenance_doc" || fail "docs/provenance.md is missing pinned value: $expected"
-done
-pass "docs/provenance.md matches Dockerfile pinned values"
-
-# 7. Exercise checksum verification success and tampered-artifact failure (offline).
+# 6. Exercise checksum verification success and tampered-artifact failure (offline).
 good_payload="$tmp/artifact.tar.xz"
 tampered_payload="$tmp/artifact-tampered.tar.xz"
 installed="$tmp/installed-bin"
@@ -157,7 +143,7 @@ set -e
 [[ ! -e "$installed" ]] || fail "set -eu pipeline must not install after checksum mismatch"
 pass "checksum verification passes on match and aborts before install on mismatch"
 
-# 8. Exercise Dockerfile's arch-selection snippet offline for amd64, arm64, and invalid arch.
+# 7. Exercise Dockerfile's arch-selection snippet offline for amd64, arm64, and invalid arch.
 run_arch_case() {
   local arch="$1"
   local snippet

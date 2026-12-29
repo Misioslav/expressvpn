@@ -4,7 +4,7 @@
 Verifies Dockerfile env vars are documented, example auth config is valid and
 covers the documented control endpoints, metrics docs include every exported
 metric, migration/healthcheck notes are present, and no obvious real secrets
-were committed in docs/examples.
+were committed in README/examples.
 """
 
 from __future__ import annotations
@@ -110,13 +110,7 @@ class DocsAlignmentTests(unittest.TestCase):
             re.IGNORECASE,
         )
         checked = [REPO_ROOT / "README.md"]
-        checked.extend(sorted((REPO_ROOT / "docs").glob("*.md")))
-        checked.extend(sorted((REPO_ROOT / "docs").glob("**/*.md")))
-        seen: set[pathlib.Path] = set()
         for path in checked:
-            if path in seen or not path.is_file():
-                continue
-            seen.add(path)
             text = path.read_text(encoding="utf-8")
             self.assertNotIn(
                 "raw.githubusercontent.com/macvk/dnsleaktest",
@@ -146,19 +140,8 @@ class DocsAlignmentTests(unittest.TestCase):
             "does not configure `ip6tables`",
             "must be configured to use this container's resolver from `/etc/resolv.conf`",
             "no IPv6 leak-protection guarantee",
-            "docs/live-acceptance.md",
         ):
             self.assertIn(phrase, README)
-
-        live_acceptance = (REPO_ROOT / "docs" / "live-acceptance.md").read_text(encoding="utf-8")
-        for phrase in (
-            "WHITELIST_DNS",
-            "IPv4 `iptables` rules",
-            "no `ip6tables` rules",
-            "--net=container:...",
-            "does not guarantee IPv6 leak protection",
-        ):
-            self.assertIn(phrase, live_acceptance)
 
     def test_no_obvious_secrets_in_docs_or_examples(self) -> None:
         secret_patterns = (
@@ -169,13 +152,7 @@ class DocsAlignmentTests(unittest.TestCase):
             re.compile(r"sk-[A-Za-z0-9]{20,}"),
         )
         checked = [REPO_ROOT / "README.md", EXAMPLE_CONFIG]
-        checked.extend(sorted((REPO_ROOT / "docs").glob("*.md")))
-        checked.extend(sorted((REPO_ROOT / "docs").glob("**/*.md")))
-        seen: set[pathlib.Path] = set()
         for path in checked:
-            if path in seen or not path.is_file():
-                continue
-            seen.add(path)
             text = path.read_text(encoding="utf-8")
             for pattern in secret_patterns:
                 self.assertIsNone(
