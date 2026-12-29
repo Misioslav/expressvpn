@@ -138,7 +138,11 @@ Record each item as pass/fail with the observed non-secret output.
    ```
    Expected: matches `NETWORK=on`, `ALLOW_LAN=true`, `LAN_CIDR`/`WHITELIST_DNS`
    configuration and policy (no unintended traffic bypass). Record non-secret
-   settings/status only.
+   settings/status only. Note that `WHITELIST_DNS` manages IPv4 `iptables` rules
+   only (no `ip6tables` rules). If you enable IPv6 or attach dependent
+   containers with `--net=container:...`, verify the dependent container's
+   `/etc/resolv.conf` and IPv6 egress/DNS leak behavior manually; this image
+   does not guarantee IPv6 leak protection beyond documented assumptions.
 
 6. **Stop/cleanup**
    ```bash
@@ -167,7 +171,7 @@ Control API API key:     PASS/FAIL (if configured)
 Control API error JSON:  PASS/FAIL (malformed/invalid JSON status)
 Metrics scrape:          PASS/FAIL (interface-up, rate metrics observed)
 Metrics path/alias:      PASS/FAIL (which server served path; alias behavior)
-Network Lock/LAN/DNS:    PASS/FAIL (configured behavior summary)
+Network Lock/LAN/DNS:    PASS/FAIL (configured behavior summary; IPv6/shared-netns if applicable)
 Notes:                   (non-secret observations; no credentials/tokens)
 ```
 

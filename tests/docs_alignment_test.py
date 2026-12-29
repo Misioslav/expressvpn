@@ -138,6 +138,28 @@ class DocsAlignmentTests(unittest.TestCase):
                 f"remote pipe-to-shell command found in {path}",
             )
 
+    def test_ipv6_and_shared_netns_dns_scope_documented(self) -> None:
+        for phrase in (
+            "IPv6 and shared network namespace scope",
+            "IPv4 DNS whitelist only",
+            "IPv6 DNS whitelisting is not managed or guaranteed",
+            "does not configure `ip6tables`",
+            "must be configured to use this container's resolver from `/etc/resolv.conf`",
+            "no IPv6 leak-protection guarantee",
+            "docs/live-acceptance.md",
+        ):
+            self.assertIn(phrase, README)
+
+        live_acceptance = (REPO_ROOT / "docs" / "live-acceptance.md").read_text(encoding="utf-8")
+        for phrase in (
+            "WHITELIST_DNS",
+            "IPv4 `iptables` rules",
+            "no `ip6tables` rules",
+            "--net=container:...",
+            "does not guarantee IPv6 leak protection",
+        ):
+            self.assertIn(phrase, live_acceptance)
+
     def test_no_obvious_secrets_in_docs_or_examples(self) -> None:
         secret_patterns = (
             re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----"),

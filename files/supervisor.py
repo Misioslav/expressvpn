@@ -1024,6 +1024,16 @@ class ExpressVPNRuntime:
             for addr in re.split(r"[\s,]+", dns_list.strip()):
                 if not addr:
                     continue
+                try:
+                    parsed_addr = ipaddress.ip_address(addr)
+                except ValueError:
+                    parsed_addr = None
+                if parsed_addr is not None and parsed_addr.version == 6:
+                    log(
+                        f"Skipping IPv6 DNS whitelist address {addr}: "
+                        "DNS whitelist manages IPv4 iptables rules only."
+                    )
+                    continue
                 for proto in ("udp", "tcp"):
                     rule = [
                         DNS_CHAIN_NAME,

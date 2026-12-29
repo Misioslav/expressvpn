@@ -150,7 +150,7 @@ docker run \
   maintainer/example:version
 ```
 
-Dependent containers share the VPN network namespace. For DNS leak avoidance, point them at the resolver in `/etc/resolv.conf` from the ExpressVPN container after it connects.
+Dependent containers share the VPN network namespace. This image does not modify or inject resolver settings into dependent containers; point them at the resolver in `/etc/resolv.conf` from the ExpressVPN container after it connects. See [Network Lock, LAN access and DNS whitelist](#network-lock-lan-access-and-dns-whitelist) for the IPv4-only DNS whitelist and IPv6 scope boundary.
 
 ## Configuration
 
@@ -166,7 +166,7 @@ Defaults below match the `Dockerfile` defaults or the runtime fallback when a va
 | `NETWORK` | Network Lock mode (`on`/`off`; other values are passed to `expressvpnctl set networklock`) | `on` |
 | `ALLOW_LAN` | Allow LAN traffic while Network Lock is active | `true` |
 | `LAN_CIDR` | Comma-separated LAN CIDRs for return routes through the default gateway | (empty) |
-| `WHITELIST_DNS` | Comma-separated DNS servers allowed through iptables on UDP/TCP port 53 | (empty) |
+| `WHITELIST_DNS` | Comma-separated IPv4 DNS servers allowed through `iptables` on UDP/TCP port 53 (IPv6 not managed) | (empty) |
 | `CONNECTION_CHECK_INTERVAL` | Seconds between supervision loop connection checks | `30` |
 | `RECONNECT_FAILURE_THRESHOLD` | Consecutive reconnect failures before writing the failure flag | `3` |
 | `DDNS` | Domain to resolve and compare with the ExpressVPN public IP | (unset) |
@@ -253,9 +253,15 @@ An unsupported value stops startup with a clear log message.
 - Network Lock is kept off during the initial handshake because it can block the connection after a restart. After a confirmed connection (and on reconnect), `files/uname.sh` applies `NETWORK`: `on` maps to `true` (disabled on kernels older than Linux 4.9 with a log message), `off` maps to `false`, and other values are passed through to `expressvpnctl set networklock`.
 - `ALLOW_LAN=true` allows LAN traffic while Network Lock is active.
 - `LAN_CIDR` adds return routes for each listed CIDR through the container's default gateway and interface. Routes are reapplied after every reconnect.
-- `WHITELIST_DNS` adds idempotent iptables `ACCEPT` rules for UDP and TCP port 53 to `1.1.1.1`-style resolvers in chain `xvpn_dns_ip_exceptions`, attached at `OUTPUT` position 1. Existing rules and chains are reused rather than duplicated.
+- `WHITELIST_DNS` adds idempotent IPv4 `iptables` `ACCEPT` rules for UDP and TCP port 53 to `1.1.1.1`-style IPv4 resolvers in chain `xvpn_dns_ip_exceptions`, attached at `OUTPUT` position 1. Existing rules and chains are reused rather than duplicated. IPv6 addresses are skipped with a log message; `ip6tables` is not managed.
 
 All three rule sets are reapplied after reconnects without creating duplicate iptables rules or routes.
+
+### IPv6 and shared network namespace scope
+
+- **IPv4 DNS whitelist only:** `WHITELIST_DNS` manages IPv4 `iptables` rules only (UDP/TCP port 53). IPv6 DNS whitelisting is not managed or guaranteed, and this runtime does not configure `ip6tables`.
+- **Shared network namespace resolver requirement:** dependent containers using `--net=container:expressvpn` or `network_mode: service:expressvpn` share this container's network namespace, not its `/etc/resolv.conf` lifecycle. They must be configured to use this container's resolver from `/etc/resolv.conf` after the VPN connects.
+- **IPv6 leak-protection boundary:** this image makes no IPv6 leak-protection guarantee beyond the ExpressVPN daemon's own behavior and the host/container network configuration. If IPv6 is enabled on your host or Docker network, verify IPv6 egress and DNS behavior manually (see [`docs/live-acceptance.md`](docs/live-acceptance.md)) or disable IPv6 on the container network.
 
 ## SOCKS5 proxy
 
@@ -481,7 +487,7 @@ docker exec expressvpn expressvpnctl get regions
 
 ## DNS leak check
 
-After connecting, ensure dependent containers use the resolver from this container's `/etc/resolv.conf` to avoid DNS leaks. Run the bundled DNS leak test script inside the container:
+After connecting, ensure dependent containers sharing this network namespace use the resolver from this container's `/etc/resolv.conf` to avoid DNS leaks. Note that `WHITELIST_DNS` is IPv4-only (`iptables`) and this image does not guarantee IPv6 DNS whitelisting or IPv6 leak protection beyond documented assumptions; see [IPv6 and shared network namespace scope](#ipv6-and-shared-network-namespace-scope). Run the bundled DNS leak test script inside the container:
 
 ```bash
 docker exec expressvpn bash /expressvpn/dnsleaktest.sh

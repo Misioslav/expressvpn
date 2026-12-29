@@ -51,6 +51,7 @@ class NetworkRulesTests(unittest.TestCase):
             directory.mkdir(parents=True, exist_ok=True)
 
         self.iptables_log = self.logs_dir / "iptables.log"
+        self.ip6tables_log = self.logs_dir / "ip6tables.log"
         self.chain_file = self.logs_dir / "iptables_chain"
         self.attached_file = self.logs_dir / "iptables_attached"
         self.rules_file = Path(f"{self.chain_file}.rules")
@@ -124,6 +125,14 @@ esac
         )
 
         _write_exec(
+            self.bin_dir / "ip6tables",
+            """#!/usr/bin/env bash
+printf '%s\\n' "$*" >> "${FAKE_IP6TABLES_LOG:?}"
+exit 0
+""",
+        )
+
+        _write_exec(
             self.bin_dir / "ip",
             """#!/usr/bin/env bash
 printf '%s\\n' "$*" >> "${FAKE_IP_LOG:?}"
@@ -173,6 +182,7 @@ exit 0
         self.base_env = {
             "PATH": f"{self.bin_dir}:{os.environ.get('PATH', '/usr/bin:/bin')}",
             "FAKE_IPTABLES_LOG": str(self.iptables_log),
+            "FAKE_IP6TABLES_LOG": str(self.ip6tables_log),
             "FAKE_IPTABLES_CHAIN_FILE": str(self.chain_file),
             "FAKE_IPTABLES_ATTACHED_FILE": str(self.attached_file),
             "FAKE_IP_LOG": str(self.ip_log),
@@ -229,6 +239,43 @@ exit 0
             "-C xvpn_dns_ip_exceptions -d 1.1.1.1/32 -p tcp -m tcp --dport 53 -j ACCEPT",
             log,
         )
+        self.assertFalse(self.ip6tables_log.exists())
+
+    def test_dns_whitelist_is_ipv4_only_and_skips_ipv6_addresses(self) -> None:
+        with self.runtime_env(
+            WHITELIST_DNS="1.1.1.1, 2606:4700:4700::1111, 2001:db8::53"
+        ) as runtime:
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                runtime.apply_dns_whitelist()
+
+        output = out.getvalue()
+        self.assertIn("Skipping IPv6 DNS whitelist address 2606:4700:4700::1111", output)
+        self.assertIn("Skipping IPv6 DNS whitelist address 2001:db8::53", output)
+        self.assertIn("IPv4 iptables rules only", output)
+
+        rules = [line for line in self.rules_file.read_text(encoding="utf-8").splitlines() if line]
+        expected = {
+            f"xvpn_dns_ip_exceptions -d 1.1.1.1/32 -p {proto} -m {proto} --dport 53 -j ACCEPT"
+            for proto in ("udp", "tcp")
+        }
+        self.assertEqual(set(rules), expected)
+
+        log = self.iptables_log.read_text(encoding="utf-8")
+        self.assertNotIn("2606:4700:4700::1111", log)
+        self.assertNotIn("2001:db8::53", log)
+        self.assertFalse(self.ip6tables_log.exists())
+
+        # IPv6-only WHITELIST_DNS adds no new rules and does not invoke ip6tables.
+        self.rules_file.write_text("", encoding="utf-8")
+        self.iptables_log.write_text("", encoding="utf-8")
+        with self.runtime_env(WHITELIST_DNS="2606:4700:4700::1111") as runtime:
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                runtime.apply_dns_whitelist()
+        self.assertEqual(self.rules_file.read_text(encoding="utf-8").strip(), "")
+        self.assertIn("Skipping IPv6 DNS whitelist address 2606:4700:4700::1111", out.getvalue())
+        self.assertFalse(self.ip6tables_log.exists())
 
     def test_lan_routes_reapply_and_fallbacks_are_graceful(self) -> None:
         with self.runtime_env(LAN_CIDR="192.168.55.0/24,10.20.0.0/16") as runtime:
