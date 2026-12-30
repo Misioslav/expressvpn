@@ -152,6 +152,11 @@ class DashboardValidationTests(unittest.TestCase):
             query_text = query.get("query") if isinstance(query, dict) else str(query)
             self.assertIn("label_values(expressvpn_connection_status", query_text)
             self.assertIn(name, query_text)
+        instance_query = variable("instance")["query"]
+        instance_query_text = (
+            instance_query.get("query") if isinstance(instance_query, dict) else str(instance_query)
+        )
+        self.assertIn('job="$job"', instance_query_text)
         for panel, target in all_targets():
             expr = target.get("expr", "")
             self.assertIn('job="$job"', expr, f"{panel.get('title')} target lacks job filter")
@@ -233,10 +238,19 @@ class DashboardValidationTests(unittest.TestCase):
 
         for title in ("VPN IP", "Public IP"):
             panel = find_panel(title)
-            mappings = panel["fieldConfig"]["defaults"]["mappings"]
-            self.assertTrue(any(m.get("type") == "special" and "Unknown" in m.get("options", {}).get("match", "")
-                                for m in mappings), f"{title} lacks Unknown mapping")
-            self.assertTrue(any(m.get("type") == "regex" for m in mappings), f"{title} lacks empty mapping")
+            # The exported sample value is always 1, so label-derived field names
+            # must be colored via field overrides rather than value mappings.
+            overrides = panel["fieldConfig"].get("overrides", [])
+            self.assertTrue(
+                any(override.get("matcher", {}).get("options") == "Unknown" for override in overrides),
+                f"{title} lacks Unknown label color override",
+            )
+            self.assertTrue(
+                any(override.get("matcher", {}).get("id") == "byRegexp" for override in overrides),
+                f"{title} lacks empty label color override",
+            )
+            self.assertEqual(panel["options"].get("textMode"), "name")
+            self.assertTrue(panel["targets"][0].get("legendFormat"))
 
         for title, unit in (
             ("VPN Bandwidth", "Bps"),

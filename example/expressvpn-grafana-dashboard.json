@@ -331,28 +331,7 @@
           "color": {
             "mode": "thresholds"
           },
-          "mappings": [
-            {
-              "type": "special",
-              "options": {
-                "match": "Unknown",
-                "result": {
-                  "text": "Unknown",
-                  "color": "orange"
-                }
-              }
-            },
-            {
-              "type": "regex",
-              "options": {
-                "pattern": "^$",
-                "result": {
-                  "text": "Unavailable",
-                  "color": "text"
-                }
-              }
-            }
-          ],
+          "mappings": [],
           "thresholds": {
             "mode": "absolute",
             "steps": [
@@ -364,7 +343,38 @@
           },
           "unit": "none"
         },
-        "overrides": []
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Unknown"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "orange"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "^$|^Value$"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "gray"
+                }
+              }
+            ]
+          }
+        ]
       },
       "gridPos": {
         "h": 4,
@@ -417,28 +427,7 @@
           "color": {
             "mode": "thresholds"
           },
-          "mappings": [
-            {
-              "type": "special",
-              "options": {
-                "match": "Unknown",
-                "result": {
-                  "text": "Unknown",
-                  "color": "orange"
-                }
-              }
-            },
-            {
-              "type": "regex",
-              "options": {
-                "pattern": "^$",
-                "result": {
-                  "text": "Unavailable",
-                  "color": "text"
-                }
-              }
-            }
-          ],
+          "mappings": [],
           "thresholds": {
             "mode": "absolute",
             "steps": [
@@ -450,7 +439,38 @@
           },
           "unit": "none"
         },
-        "overrides": []
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Unknown"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "orange"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "^$|^Value$"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "gray"
+                }
+              }
+            ]
+          }
+        ]
       },
       "gridPos": {
         "h": 4,
@@ -1615,14 +1635,14 @@
           "type": "prometheus",
           "uid": "$datasource"
         },
-        "definition": "label_values(expressvpn_connection_status, instance)",
+        "definition": "label_values(expressvpn_connection_status{job=\"$job\"}, instance)",
         "includeAll": false,
         "label": "Instance",
         "multi": false,
         "name": "instance",
         "options": [],
         "query": {
-          "query": "label_values(expressvpn_connection_status, instance)",
+          "query": "label_values(expressvpn_connection_status{job=\"$job\"}, instance)",
           "refId": "StandardVariableQuery"
         },
         "refresh": 1,
