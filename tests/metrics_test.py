@@ -6,6 +6,7 @@ container paths rewritten into a temporary root, plus fake sysfs, fake
 expressvpnctl/ip binaries and local HTTP requests only.
 """
 
+import json
 import os
 import pathlib
 import re
@@ -26,15 +27,19 @@ STATE_KEYS = [
     "connect_attempts",
     "connect_failures",
     "state_changes",
-    "last_rx_bytes",
-    "last_tx_bytes",
-    "last_net_ts",
+    "ctl_errors_total",
 ]
 INT_KEYS = [key for key in STATE_KEYS if key != "last_state"]
 
 FAKE_CTL = """#!/usr/bin/env bash
 if [[ -n "${FAKE_CTL_LOG:-}" ]]; then
   printf '%s\\n' "$*" >> "$FAKE_CTL_LOG"
+fi
+if [[ -n "${FAKE_CTL_FAIL:-}" && "${1:-} ${2:-}" == "${FAKE_CTL_FAIL}" ]]; then
+  exit "${FAKE_CTL_FAIL_CODE:-1}"
+fi
+if [[ -n "${FAKE_CTL_SLEEP:-}" && "${1:-} ${2:-}" == "${FAKE_CTL_SLEEP}" ]]; then
+  exec sleep 10
 fi
 case "${1:-} ${2:-}" in
   "get connectionstate") printf '%s\\n' "${FAKE_CTL_CONNECTIONSTATE:-Connected}" ;;
@@ -89,6 +94,8 @@ class MetricsTestBase(unittest.TestCase):
         replacements = [
             ("/tmp/expressvpn-metrics.state", str(self.tmp_dir / "expressvpn-metrics.state")),
             ("/tmp/expressvpn-metrics.lock", str(self.tmp_dir / "expressvpn-metrics.lock")),
+            ("/tmp/expressvpn/service-health.json", str(self.expr_dir / "service-health.json")),
+            ("/tmp/expressvpn/reconnect-failure.flag", str(self.expr_dir / "reconnect-failure.flag")),
             ("/sys/class/net", str(self.sys_net)),
             ("/expressvpn", str(self.expr_dir)),
         ]
@@ -104,6 +111,8 @@ class MetricsTestBase(unittest.TestCase):
 
         self.state_file = self.tmp_dir / "expressvpn-metrics.state"
         self.lock_path = self.tmp_dir / "expressvpn-metrics.lock"
+        self.health_file = self.expr_dir / "service-health.json"
+        self.failure_flag = self.expr_dir / "reconnect-failure.flag"
         self.ctl_log = self.log_dir / "ctl.log"
         self.ctl_log.write_text("", encoding="utf-8")
 
@@ -231,6 +240,7 @@ class LockAndStateTests(MetricsTestBase):
             result = self.run_metrics(FAKE_CTL_CONNECTIONSTATE="Connected")
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn("expressvpn_connection_status 1", result.stdout)
+            self.assertIn("expressvpn_metrics_state_lock_acquired 0", result.stdout)
             self.assertFalse(self.state_file.exists(), "live lock owner's state must not be overwritten")
             self.assertTrue(self.lock_path.is_dir(), "live lock must not be stolen")
         finally:
@@ -245,9 +255,7 @@ class LockAndStateTests(MetricsTestBase):
             "connect_attempts=1\n"
             "connect_failures=1\n"
             "state_changes=1\n"
-            "last_rx_bytes=0\n"
-            "last_tx_bytes=0\n"
-            "last_net_ts=0\n"
+            "ctl_errors_total=0\n"
         )
         env = self.env(FAKE_CTL_CONNECTIONSTATE="Connected")
         procs = [
@@ -355,8 +363,8 @@ class InterfaceAndRateTests(MetricsTestBase):
         self.assertIn('expressvpn_vpn_interface_mtu_bytes{interface="tun0"} 1400', result.stdout)
         self.assertIn('expressvpn_network_rx_bytes_total{interface="tun0"} 1234', result.stdout)
         self.assertIn('expressvpn_network_tx_bytes_total{interface="tun0"} 567', result.stdout)
-        self.assertIn('expressvpn_network_rx_bytes_per_second{interface="tun0"} 0', result.stdout)
-        self.assertIn('expressvpn_network_tx_bytes_per_second{interface="tun0"} 0', result.stdout)
+        self.assertNotIn("expressvpn_network_rx_bytes_per_second", result.stdout)
+        self.assertNotIn("expressvpn_network_tx_bytes_per_second", result.stdout)
 
         (iface / "carrier").unlink()
         (iface / "flags").write_text("0x1\n", encoding="utf-8")
@@ -410,32 +418,377 @@ class InterfaceAndRateTests(MetricsTestBase):
         self.assertIn('expressvpn_vpn_interface_info{interface="tun1"} 1', result.stdout)
         self.assertIn('expressvpn_network_rx_bytes_total{interface="tun1"} 200', result.stdout)
 
-    def test_rate_metrics_from_persisted_counters(self):
+    def test_per_second_metrics_removed_and_legacy_state_migrated(self):
         self.make_interface("tun0", rx=1000, tx=500, operstate="up")
-        now = int(time.time())
         self.write_state_text(
-            f"last_state=Connected\n"
-            f"last_state_ts={now - 60}\n"
-            f"connected_since={now - 60}\n"
-            f"connect_attempts=0\n"
-            f"connect_failures=0\n"
-            f"state_changes=1\n"
-            f"last_rx_bytes=800\n"
-            f"last_tx_bytes=300\n"
-            f"last_net_ts={now - 10}\n"
+            "last_state=Connected\n"
+            "last_state_ts=1700000000\n"
+            "connected_since=1700000000\n"
+            "connect_attempts=4\n"
+            "connect_failures=2\n"
+            "state_changes=7\n"
+            "last_rx_bytes=800\n"
+            "last_tx_bytes=300\n"
+            "last_net_ts=1700000010\n"
         )
         result = self.run_metrics(FAKE_CTL_CONNECTIONSTATE="Connected")
         self.assertEqual(result.returncode, 0, result.stderr)
-        rx_match = re.search(r'expressvpn_network_rx_bytes_per_second\{interface="tun0"\} ([0-9.]+)', result.stdout)
-        tx_match = re.search(r'expressvpn_network_tx_bytes_per_second\{interface="tun0"\} ([0-9.]+)', result.stdout)
-        self.assertIsNotNone(rx_match)
-        self.assertIsNotNone(tx_match)
-        self.assertGreater(float(rx_match.group(1)), 0.0)
-        self.assertGreater(float(tx_match.group(1)), 0.0)
-        self.assertRegex(rx_match.group(1), r"^[0-9]+\.[0-9]{2}$")
+        self.assertNotIn("expressvpn_network_rx_bytes_per_second", result.stdout)
+        self.assertNotIn("expressvpn_network_tx_bytes_per_second", result.stdout)
+        self.assertIn("expressvpn_state_changes_total 7", result.stdout)
+        self.assertIn("expressvpn_connect_attempts_total 4", result.stdout)
+        self.assertIn("expressvpn_connect_failures_total 2", result.stdout)
+        self.assertIn("expressvpn_metrics_ctl_errors_total 0", result.stdout)
         state = parse_state(self.state_file)
-        self.assertEqual(state["last_rx_bytes"], "1000")
-        self.assertEqual(state["last_tx_bytes"], "500")
+        self.assertEqual(set(state), set(STATE_KEYS))
+        self.assertNotIn("last_rx_bytes", state)
+        self.assertNotIn("last_tx_bytes", state)
+        self.assertNotIn("last_net_ts", state)
+        self.assertEqual(state["state_changes"], "7")
+        self.assertEqual(state["ctl_errors_total"], "0")
+
+        # A second scrape still emits raw counters without exporter-side rates.
+        result = self.run_metrics(FAKE_CTL_CONNECTIONSTATE="Connected")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('expressvpn_network_rx_bytes_total{interface="tun0"} 1000', result.stdout)
+        self.assertIn('expressvpn_network_tx_bytes_total{interface="tun0"} 500', result.stdout)
+        self.assertNotIn("per_second", result.stdout)
+
+
+class ExpositionFormatTests(MetricsTestBase):
+    EXPECTED_FAMILIES = {
+        "expressvpn_connection_status",
+        "expressvpn_connection_state",
+        "expressvpn_connection_uptime_seconds",
+        "expressvpn_last_state_change_timestamp_seconds",
+        "expressvpn_state_changes_total",
+        "expressvpn_connect_attempts_total",
+        "expressvpn_connect_failures_total",
+        "expressvpn_connection_info",
+        "expressvpn_vpn_ip_info",
+        "expressvpn_public_ip_info",
+        "expressvpn_service_healthy",
+        "expressvpn_vpn_desired_connected",
+        "expressvpn_vpn_connected",
+        "expressvpn_vpn_consecutive_failures",
+        "expressvpn_service_health",
+        "expressvpn_service_running",
+        "expressvpn_service_consecutive_failures",
+        "expressvpn_service_health_updated_timestamp_seconds",
+        "expressvpn_reconnect_failure_flag",
+        "expressvpn_vpn_interface_info",
+        "expressvpn_vpn_interface_up",
+        "expressvpn_vpn_interface_mtu_bytes",
+        "expressvpn_network_rx_bytes_total",
+        "expressvpn_network_tx_bytes_total",
+        "expressvpn_network_rx_packets_total",
+        "expressvpn_network_tx_packets_total",
+        "expressvpn_network_rx_errors_total",
+        "expressvpn_network_tx_errors_total",
+        "expressvpn_network_rx_dropped_total",
+        "expressvpn_network_tx_dropped_total",
+        "expressvpn_metrics_ctl_errors_total",
+        "expressvpn_metrics_scrape_duration_seconds",
+        "expressvpn_metrics_state_lock_acquired",
+        "expressvpn_metrics_last_scrape_timestamp_seconds",
+    }
+
+    def test_help_and_type_metadata_for_every_exported_family(self):
+        self.make_interface("tun0", operstate="up")
+        result = self.run_metrics()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(result.stdout.startswith("Content-Type: text/plain; version=0.0.4\n\n"))
+        _, body = result.stdout.split("\n\n", 1)
+        helps = {}
+        types = {}
+        sample_order = []
+        samples = {}
+        for line in body.splitlines():
+            if line.startswith("# HELP "):
+                parts = line.split(" ", 3)
+                self.assertEqual(len(parts), 4, line)
+                name = parts[2]
+                self.assertNotIn(name, helps, f"duplicate HELP for {name}")
+                self.assertTrue(parts[3].strip(), f"empty HELP for {name}")
+                helps[name] = parts[3]
+            elif line.startswith("# TYPE "):
+                parts = line.split()
+                self.assertEqual(len(parts), 4, line)
+                name, kind = parts[2], parts[3]
+                self.assertNotIn(name, types, f"duplicate TYPE for {name}")
+                self.assertIn(kind, {"counter", "gauge"}, line)
+                types[name] = kind
+            else:
+                self.assertFalse(line.startswith("#"), f"unexpected comment: {line}")
+                match = re.match(r"^([a-zA-Z_:][a-zA-Z0-9_:]*)", line)
+                self.assertIsNotNone(match, line)
+                name = match.group(1)
+                self.assertIn(name, helps, f"missing HELP for {name}")
+                self.assertIn(name, types, f"missing TYPE for {name}")
+                if not sample_order or sample_order[-1] != name:
+                    self.assertNotIn(name, sample_order, f"metric family {name} is not contiguous")
+                    sample_order.append(name)
+                samples.setdefault(name, []).append(line)
+
+        self.assertTrue(self.EXPECTED_FAMILIES.issubset(set(helps)), sorted(self.EXPECTED_FAMILIES - set(helps)))
+        self.assertEqual(set(helps), set(types))
+        for name, kind in types.items():
+            expected_kind = "counter" if name.endswith("_total") else "gauge"
+            self.assertEqual(kind, expected_kind, f"wrong TYPE for {name}")
+            self.assertIn(name, samples, f"metadata emitted without samples for {name}")
+
+    def test_label_escaping_backslash_newline_and_quote(self):
+        self.make_interface("tun0", operstate="up")
+        raw = 'alpha\\beta"gamma\ndelta'
+        result = self.run_metrics(FAKE_CTL_REGION=raw)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        _, body = result.stdout.split("\n\n", 1)
+        info_lines = [line for line in body.splitlines() if line.startswith("expressvpn_connection_info{")]
+        self.assertEqual(len(info_lines), 1)
+        self.assertIn(r'server="alpha\\beta\"gamma\ndelta"', info_lines[0])
+        self.assertIn(r'connected_server="alpha\\beta\"gamma\ndelta"', info_lines[0])
+
+        result = self.run_metrics(FAKE_CTL_CONNECTIONSTATE='weird\\state"x\ny')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        _, body = result.stdout.split("\n\n", 1)
+        state_lines = [line for line in body.splitlines() if line.startswith("expressvpn_connection_state{")]
+        self.assertEqual(len(state_lines), 1)
+        self.assertEqual(state_lines[0], r'expressvpn_connection_state{state="weird\\state\"x\ny"} 1')
+
+
+class HealthMetricsTests(MetricsTestBase):
+    def write_health(self, payload):
+        self.health_file.write_text(json.dumps(payload), encoding="utf-8")
+
+    def test_health_metrics_from_supervisor_file_and_whitelist(self):
+        self.make_interface("tun0", operstate="up")
+        self.write_health(
+            {
+                "healthy": True,
+                "vpn": {
+                    "desired_connected": True,
+                    "connected": False,
+                    "target": "/secret/path-target",
+                    "protocol": "wireguard",
+                    "consecutive_failures": 2,
+                },
+                "services": {
+                    "vpn_daemon": {
+                        "enabled": True,
+                        "running": True,
+                        "healthy": True,
+                        "consecutive_failures": 0,
+                        "last_error": "/secret/path-error",
+                    },
+                    "metrics": {"healthy": True, "running": True, "consecutive_failures": 1},
+                    "socks": {"healthy": False, "running": False, "consecutive_failures": 3},
+                    "control_server": {"healthy": True, "running": False, "consecutive_failures": 4},
+                    "unlisted_service": {
+                        "healthy": False,
+                        "running": False,
+                        "consecutive_failures": 99,
+                    },
+                },
+                "updated_at": 1700000123.456,
+            }
+        )
+        self.failure_flag.write_text("", encoding="utf-8")
+        result = self.run_metrics()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for line in (
+            "expressvpn_service_healthy 1",
+            "expressvpn_vpn_desired_connected 1",
+            "expressvpn_vpn_connected 0",
+            "expressvpn_vpn_consecutive_failures 2",
+            'expressvpn_service_health{service="vpn_daemon"} 1',
+            'expressvpn_service_running{service="vpn_daemon"} 1',
+            'expressvpn_service_consecutive_failures{service="vpn_daemon"} 0',
+            'expressvpn_service_health{service="metrics"} 1',
+            'expressvpn_service_running{service="metrics"} 1',
+            'expressvpn_service_consecutive_failures{service="metrics"} 1',
+            'expressvpn_service_health{service="socks"} 0',
+            'expressvpn_service_running{service="socks"} 0',
+            'expressvpn_service_consecutive_failures{service="socks"} 3',
+            'expressvpn_service_health{service="control_server"} 1',
+            'expressvpn_service_running{service="control_server"} 0',
+            'expressvpn_service_consecutive_failures{service="control_server"} 4',
+            "expressvpn_service_health_updated_timestamp_seconds 1700000123.456",
+            "expressvpn_reconnect_failure_flag 1",
+        ):
+            self.assertIn(line, result.stdout)
+        self.assertNotIn("unlisted_service", result.stdout)
+        self.assertNotIn("/secret/path", result.stdout)
+        self.assertNotIn("wireguard", result.stdout)
+
+    def test_missing_corrupt_and_malformed_health_files_default_deterministically(self):
+        self.make_interface("tun0", operstate="up")
+        cases = [
+            ("missing", None),
+            ("corrupt", "{not-json"),
+            ("non-object", "[]"),
+            ("wrong-types", json.dumps({"healthy": "yes", "vpn": "bad", "services": {"metrics": "bad"}, "updated_at": "nan"})),
+            ("int-bool", json.dumps({"healthy": 1, "vpn": {"desired_connected": 1, "connected": 1}, "services": {"socks": {"healthy": 1, "running": 1}}})),
+        ]
+        expected_lines = [
+            "expressvpn_service_healthy 0",
+            "expressvpn_vpn_desired_connected 0",
+            "expressvpn_vpn_connected 0",
+            "expressvpn_vpn_consecutive_failures 0",
+            "expressvpn_service_health_updated_timestamp_seconds 0.000",
+            "expressvpn_reconnect_failure_flag 0",
+        ]
+        for service in ("vpn_daemon", "metrics", "socks", "control_server"):
+            expected_lines.extend(
+                [
+                    'expressvpn_service_health{service="%s"} 0' % service,
+                    'expressvpn_service_running{service="%s"} 0' % service,
+                    'expressvpn_service_consecutive_failures{service="%s"} 0' % service,
+                ]
+            )
+        for name, content in cases:
+            with self.subTest(case=name):
+                if self.health_file.exists():
+                    self.health_file.unlink()
+                if content is not None:
+                    self.health_file.write_text(content, encoding="utf-8")
+                result = self.run_metrics()
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("# TYPE expressvpn_service_healthy gauge", result.stdout)
+                for line in expected_lines:
+                    self.assertIn(line, result.stdout)
+
+        if self.health_file.exists():
+            self.health_file.unlink()
+        self.health_file.mkdir()
+        try:
+            result = self.run_metrics()
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("expressvpn_service_healthy 0", result.stdout)
+        finally:
+            self.health_file.rmdir()
+
+    def test_reconnect_failure_flag_tracks_file_presence(self):
+        self.make_interface("tun0", operstate="up")
+        result = self.run_metrics()
+        self.assertIn("expressvpn_reconnect_failure_flag 0", result.stdout)
+        self.failure_flag.write_text("", encoding="utf-8")
+        result = self.run_metrics()
+        self.assertIn("expressvpn_reconnect_failure_flag 1", result.stdout)
+        self.failure_flag.unlink()
+        result = self.run_metrics()
+        self.assertIn("expressvpn_reconnect_failure_flag 0", result.stdout)
+
+
+class SelfHealthMetricsTests(MetricsTestBase):
+    def test_self_health_metrics_normal_scrape(self):
+        self.make_interface("tun0", operstate="up")
+        before = int(time.time())
+        result = self.run_metrics()
+        after = int(time.time())
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("expressvpn_metrics_ctl_errors_total 0", result.stdout)
+        self.assertIn("expressvpn_metrics_state_lock_acquired 1", result.stdout)
+        duration_match = re.search(
+            r"^expressvpn_metrics_scrape_duration_seconds ([0-9]+\.[0-9]{6})$", result.stdout, re.MULTILINE
+        )
+        self.assertIsNotNone(duration_match)
+        self.assertGreaterEqual(float(duration_match.group(1)), 0.0)
+        self.assertLess(float(duration_match.group(1)), 30.0)
+        timestamp_match = re.search(
+            r"^expressvpn_metrics_last_scrape_timestamp_seconds (\d+)$", result.stdout, re.MULTILINE
+        )
+        self.assertIsNotNone(timestamp_match)
+        self.assertGreaterEqual(int(timestamp_match.group(1)), before)
+        self.assertLessEqual(int(timestamp_match.group(1)), after)
+        state = parse_state(self.state_file)
+        self.assertEqual(state["ctl_errors_total"], "0")
+
+    def test_ctl_errors_are_counted_and_persisted(self):
+        self.make_interface("tun0", operstate="up")
+        first = self.run_metrics(FAKE_CTL_FAIL="get region", FAKE_CTL_FAIL_CODE="2")
+        self.assertEqual(first.returncode, 0, first.stderr)
+        self.assertIn("expressvpn_metrics_ctl_errors_total 1", first.stdout)
+        self.assertEqual(parse_state(self.state_file)["ctl_errors_total"], "1")
+
+        second = self.run_metrics(FAKE_CTL_FAIL="get region", FAKE_CTL_FAIL_CODE="2")
+        self.assertEqual(second.returncode, 0, second.stderr)
+        self.assertIn("expressvpn_metrics_ctl_errors_total 2", second.stdout)
+        self.assertEqual(parse_state(self.state_file)["ctl_errors_total"], "2")
+
+        third = self.run_metrics()
+        self.assertEqual(third.returncode, 0, third.stderr)
+        self.assertIn("expressvpn_metrics_ctl_errors_total 2", third.stdout)
+
+    def test_ctl_timeout_is_counted_as_error(self):
+        self.make_interface("tun0", operstate="up")
+        result = self.run_metrics(FAKE_CTL_SLEEP="get region", timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("expressvpn_metrics_ctl_errors_total 1", result.stdout)
+        self.assertEqual(parse_state(self.state_file)["ctl_errors_total"], "1")
+
+    def test_live_lock_records_lock_not_acquired(self):
+        self.make_interface("tun0", operstate="up")
+        self.lock_path.mkdir()
+        (self.lock_path / "owner.json").write_text(
+            '{"pid": %d, "ts": %f, "token": "live"}' % (os.getpid(), time.time()),
+            encoding="utf-8",
+        )
+        try:
+            result = self.run_metrics()
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("expressvpn_metrics_state_lock_acquired 0", result.stdout)
+            self.assertFalse(self.state_file.exists())
+        finally:
+            shutil.rmtree(self.lock_path, ignore_errors=True)
+
+    def test_live_lock_does_not_export_unpersisted_ctl_error_increment(self):
+        self.make_interface("tun0", operstate="up")
+        self.write_state_text(
+            "last_state=Connected\n"
+            "last_state_ts=100\n"
+            "connected_since=100\n"
+            "connect_attempts=0\n"
+            "connect_failures=0\n"
+            "state_changes=1\n"
+            "ctl_errors_total=2\n"
+        )
+        self.lock_path.mkdir()
+        (self.lock_path / "owner.json").write_text(
+            '{"pid": %d, "ts": %f, "token": "live"}' % (os.getpid(), time.time()),
+            encoding="utf-8",
+        )
+        try:
+            result = self.run_metrics(FAKE_CTL_FAIL="get region", FAKE_CTL_FAIL_CODE="2")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("expressvpn_metrics_state_lock_acquired 0", result.stdout)
+            self.assertIn("expressvpn_metrics_ctl_errors_total 2", result.stdout)
+            self.assertEqual(parse_state(self.state_file)["ctl_errors_total"], "2")
+        finally:
+            shutil.rmtree(self.lock_path, ignore_errors=True)
+
+        result = self.run_metrics(FAKE_CTL_FAIL="get region", FAKE_CTL_FAIL_CODE="2")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("expressvpn_metrics_state_lock_acquired 1", result.stdout)
+        self.assertIn("expressvpn_metrics_ctl_errors_total 3", result.stdout)
+        self.assertEqual(parse_state(self.state_file)["ctl_errors_total"], "3")
+
+    def test_state_persist_failure_reports_lock_not_persisted_and_keeps_committed_total(self):
+        self.make_interface("tun0", operstate="up")
+        self.state_file.mkdir()
+        try:
+            result = self.run_metrics(FAKE_CTL_FAIL="get region", FAKE_CTL_FAIL_CODE="2")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("expressvpn_metrics_state_lock_acquired 0", result.stdout)
+            self.assertIn("expressvpn_metrics_ctl_errors_total 0", result.stdout)
+            self.assert_no_lock_or_temp_files()
+        finally:
+            shutil.rmtree(self.state_file, ignore_errors=True)
+
+        result = self.run_metrics(FAKE_CTL_FAIL="get region", FAKE_CTL_FAIL_CODE="2")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("expressvpn_metrics_state_lock_acquired 1", result.stdout)
+        self.assertIn("expressvpn_metrics_ctl_errors_total 1", result.stdout)
+        self.assertEqual(parse_state(self.state_file)["ctl_errors_total"], "1")
 
 
 class MetricsServerTests(MetricsTestBase):

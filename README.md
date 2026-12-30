@@ -416,9 +416,13 @@ Enable with `METRICS_PROMETHEUS=on`.
 
 The primary server is `busybox httpd`, listening on `METRICS_IP:METRICS_PORT` (plain HTTP; IPv6 addresses are formatted as `[METRICS_IP]:METRICS_PORT`) and serving the configured path. If `httpd` cannot start or bind, the supervisor falls back to a `socat`-fronted `metrics-server.sh` on the same bind address and port (`TCP6-LISTEN` with `bind=[addr]` for specific IPv6 addresses) that serves the configured path and also accepts `/metrics` (optionally with a query string) as an alias. Both servers return `405` for non-GET requests and `404` for unknown paths. Because metrics are served over plain HTTP without authentication or TLS, expose only needed ports, restrict `METRICS_IP` and port publishing, and terminate TLS at an external reverse proxy if scraping across untrusted networks.
 
-Scrape state is stored atomically in `/tmp/expressvpn-metrics.state` and serialized with `/tmp/expressvpn-metrics.lock`. Stale locks from dead owners (or older than 30 seconds) are recovered safely, and concurrent scrapes do not corrupt state. `expressvpn_network_rx_bytes_per_second` and `expressvpn_network_tx_bytes_per_second` are computed between consecutive successful scrapes that update state (byte delta divided by elapsed whole seconds, two decimal places). The first scrape, or a missing/corrupt state file, reports rates as `0`.
+Scrape state is stored atomically in `/tmp/expressvpn-metrics.state` and serialized with `/tmp/expressvpn-metrics.lock`. Stale locks from dead owners (or older than 30 seconds) are recovered safely, and concurrent scrapes do not corrupt state. The exporter emits Prometheus text format 0.0.4 with `# HELP` and `# TYPE` metadata for every exported metric family (counters for `*_total`, gauges otherwise). Label values escape backslashes, newlines and double quotes. Network byte and packet counters are exported as raw cumulative counters; compute rates in PromQL (for example `rate(expressvpn_network_rx_bytes_total[$__rate_interval])` and `rate(expressvpn_network_tx_bytes_total[$__rate_interval])`) so counter resets and missed scrapes are handled by Prometheus. Legacy state files from older exporters load with safe defaults.
 
 `expressvpn_vpn_interface_up` uses Linux sysfs signals: it is `1` when `operstate` is `up`, or when `operstate` is `unknown`/missing and `carrier` is `1` (or `flags` has `IFF_UP` and carrier is not `0`). Linux TUN devices often report `operstate` as `unknown` while operational. When no VPN interface is detected, the exporter emits `expressvpn_vpn_interface_info{interface=""} 0`, `expressvpn_vpn_interface_up{interface=""} 0` and `expressvpn_vpn_interface_mtu_bytes{interface=""} 0` instead of the full interface metric set.
+
+Supervisor health signals are exported from `/tmp/expressvpn/service-health.json` and `/tmp/expressvpn/reconnect-failure.flag`. Only whitelisted scalar fields are exported (no paths, error strings, targets or arbitrary values): overall health, VPN desired/connected state and consecutive failures, per-service `expressvpn_service_health{service}`, `expressvpn_service_running{service}` and `expressvpn_service_consecutive_failures{service}` for the services `vpn_daemon`, `metrics`, `socks` and `control_server`, the health report timestamp, and `expressvpn_reconnect_failure_flag` (`1` when the failure flag file exists). If the health file is missing, unreadable or malformed, these metrics deterministically report `0` (timestamp `0`) and the scrape still succeeds.
+
+Exporter self-health metrics: `expressvpn_metrics_ctl_errors_total` counts `expressvpnctl` invocation errors and timeouts (persisted in scrape state by the lock-owning scrape), `expressvpn_metrics_scrape_duration_seconds` reports the current scrape render duration, `expressvpn_metrics_state_lock_acquired` is `1` when this scrape acquired the state lock and successfully persisted state or `0` when state persistence was skipped (another live scrape holds the lock) or failed, and `expressvpn_metrics_last_scrape_timestamp_seconds` reports the scrape Unix timestamp. Exported counter values reflect durably persisted increments so concurrent scrapes cannot cause artificial counter resets.
 
 ### Exported metrics
 
@@ -432,21 +436,32 @@ Scrape state is stored atomically in `/tmp/expressvpn-metrics.state` and seriali
 - `expressvpn_connection_info{server,connected_server,protocol,network_lock}`
 - `expressvpn_vpn_ip_info{ip}`
 - `expressvpn_public_ip_info{ip}`
+- `expressvpn_service_healthy` (`0`/`1`)
+- `expressvpn_vpn_desired_connected` (`0`/`1`)
+- `expressvpn_vpn_connected` (`0`/`1`)
+- `expressvpn_vpn_consecutive_failures`
+- `expressvpn_service_health{service}` (`0`/`1`)
+- `expressvpn_service_running{service}` (`0`/`1`)
+- `expressvpn_service_consecutive_failures{service}`
+- `expressvpn_service_health_updated_timestamp_seconds`
+- `expressvpn_reconnect_failure_flag` (`0`/`1`)
 - `expressvpn_vpn_interface_info{interface}`
 - `expressvpn_vpn_interface_up{interface}`
 - `expressvpn_vpn_interface_mtu_bytes{interface}`
 - `expressvpn_network_rx_bytes_total{interface}`
 - `expressvpn_network_tx_bytes_total{interface}`
-- `expressvpn_network_rx_bytes_per_second{interface}`
-- `expressvpn_network_tx_bytes_per_second{interface}`
 - `expressvpn_network_rx_packets_total{interface}`
 - `expressvpn_network_tx_packets_total{interface}`
 - `expressvpn_network_rx_errors_total{interface}`
 - `expressvpn_network_tx_errors_total{interface}`
 - `expressvpn_network_rx_dropped_total{interface}`
 - `expressvpn_network_tx_dropped_total{interface}`
+- `expressvpn_metrics_ctl_errors_total`
+- `expressvpn_metrics_scrape_duration_seconds`
+- `expressvpn_metrics_state_lock_acquired` (`0`/`1`)
+- `expressvpn_metrics_last_scrape_timestamp_seconds`
 
-IP labels come from `expressvpnctl get vpnip` and `expressvpnctl get pubip`; if the daemon reports `Unknown`, the label contains that value.
+IP labels come from `expressvpnctl get vpnip` and `expressvpnctl get pubip`; if the daemon reports `Unknown`, the label contains that value. Use `rate(expressvpn_network_rx_bytes_total[$__rate_interval])` and `rate(expressvpn_network_tx_bytes_total[$__rate_interval])` in dashboards and alerts instead of exporter-side per-second metrics.
 
 ### Prometheus scrape config
 

@@ -82,13 +82,18 @@ class DocsAlignmentTests(unittest.TestCase):
         missing = sorted(name for name in metric_names if name not in README)
         self.assertEqual(missing, [], f"metrics emitted by metrics.cgi missing from README: {missing}")
         for phrase in (
-            "expressvpn_network_rx_bytes_per_second",
-            "expressvpn_network_tx_bytes_per_second",
+            "rate(expressvpn_network_rx_bytes_total[$__rate_interval])",
+            "rate(expressvpn_network_tx_bytes_total[$__rate_interval])",
+            "expressvpn_service_healthy",
+            "expressvpn_reconnect_failure_flag",
+            "expressvpn_metrics_scrape_duration_seconds",
             "`/metrics`",
             "configured path",
             "must be an absolute path ending in `.cgi`",
         ):
             self.assertIn(phrase, README)
+        self.assertNotIn("expressvpn_network_rx_bytes_per_second", README)
+        self.assertNotIn("expressvpn_network_tx_bytes_per_second", README)
 
     def test_security_migration_and_healthcheck_notes_present(self) -> None:
         for phrase in (
