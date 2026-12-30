@@ -1201,10 +1201,11 @@ if grep -Fq 'Content-Type: text/plain; version=0.0.4' <<<"$metrics_out" \
   && grep -Fq 'expressvpn_connection_status 1' <<<"$metrics_out" \
   && grep -Fq 'expressvpn_connection_state{state="Connected"} 1' <<<"$metrics_out" \
   && grep -Fq 'expressvpn_network_rx_bytes_total{interface="tun0"} 1000' <<<"$metrics_out" \
-  && grep -Fq 'expressvpn_network_rx_bytes_per_second{interface="tun0"} 0' <<<"$metrics_out" \
-  && grep -Fq 'expressvpn_network_tx_bytes_per_second{interface="tun0"} 0' <<<"$metrics_out" \
+  && grep -Fq '# TYPE expressvpn_network_rx_bytes_total counter' <<<"$metrics_out" \
+  && grep -Fq '# TYPE expressvpn_connection_status gauge' <<<"$metrics_out" \
+  && ! grep -Fq 'per_second' <<<"$metrics_out" \
   && grep -Fq 'expressvpn_vpn_interface_up{interface="tun0"} 0' <<<"$metrics_out"; then
-  pass_case "metrics.cgi emits Prometheus metrics, rate metrics, and current operstate=unknown -> 0 behavior"
+  pass_case "metrics.cgi emits Prometheus metrics with HELP/TYPE metadata, raw counters, and current operstate=unknown -> 0 behavior"
 else
   fail_case "metrics.cgi output check"
 fi
