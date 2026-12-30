@@ -1,0 +1,18 @@
+{
+  "$schema": "https://t3.codes/schema/t3.json",
+  "scripts": [
+    {
+      "name": "Prepare tools",
+      "command": "python3 ~/gitea/meta/scripts/env_doctor.py --fix",
+      "icon": "configure",
+      "runOnWorktreeCreate": true,
+      "async": false
+    },
+    {
+      "name": "Check expressbuild.sh",
+      "command": "bash -n expressbuild.sh",
+      "icon": "test",
+      "runOnWorktreeCreate": false
+    }
+  ]
+}
