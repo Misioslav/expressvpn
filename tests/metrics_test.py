@@ -741,6 +741,55 @@ class SelfHealthMetricsTests(MetricsTestBase):
         finally:
             shutil.rmtree(self.lock_path, ignore_errors=True)
 
+    def test_live_lock_does_not_export_unpersisted_ctl_error_increment(self):
+        self.make_interface("tun0", operstate="up")
+        self.write_state_text(
+            "last_state=Connected\n"
+            "last_state_ts=100\n"
+            "connected_since=100\n"
+            "connect_attempts=0\n"
+            "connect_failures=0\n"
+            "state_changes=1\n"
+            "ctl_errors_total=2\n"
+        )
+        self.lock_path.mkdir()
+        (self.lock_path / "owner.json").write_text(
+            '{"pid": %d, "ts": %f, "token": "live"}' % (os.getpid(), time.time()),
+            encoding="utf-8",
+        )
+        try:
+            result = self.run_metrics(FAKE_CTL_FAIL="get region", FAKE_CTL_FAIL_CODE="2")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("expressvpn_metrics_state_lock_acquired 0", result.stdout)
+            self.assertIn("expressvpn_metrics_ctl_errors_total 2", result.stdout)
+            self.assertEqual(parse_state(self.state_file)["ctl_errors_total"], "2")
+        finally:
+            shutil.rmtree(self.lock_path, ignore_errors=True)
+
+        result = self.run_metrics(FAKE_CTL_FAIL="get region", FAKE_CTL_FAIL_CODE="2")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("expressvpn_metrics_state_lock_acquired 1", result.stdout)
+        self.assertIn("expressvpn_metrics_ctl_errors_total 3", result.stdout)
+        self.assertEqual(parse_state(self.state_file)["ctl_errors_total"], "3")
+
+    def test_state_persist_failure_reports_lock_not_persisted_and_keeps_committed_total(self):
+        self.make_interface("tun0", operstate="up")
+        self.state_file.mkdir()
+        try:
+            result = self.run_metrics(FAKE_CTL_FAIL="get region", FAKE_CTL_FAIL_CODE="2")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("expressvpn_metrics_state_lock_acquired 0", result.stdout)
+            self.assertIn("expressvpn_metrics_ctl_errors_total 0", result.stdout)
+            self.assert_no_lock_or_temp_files()
+        finally:
+            shutil.rmtree(self.state_file, ignore_errors=True)
+
+        result = self.run_metrics(FAKE_CTL_FAIL="get region", FAKE_CTL_FAIL_CODE="2")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("expressvpn_metrics_state_lock_acquired 1", result.stdout)
+        self.assertIn("expressvpn_metrics_ctl_errors_total 1", result.stdout)
+        self.assertEqual(parse_state(self.state_file)["ctl_errors_total"], "1")
+
 
 class MetricsServerTests(MetricsTestBase):
     def test_metrics_cgi_rejects_non_get_without_httpd(self):

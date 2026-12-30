@@ -184,7 +184,7 @@ METRIC_METADATA = {
     ),
     "expressvpn_metrics_state_lock_acquired": (
         "gauge",
-        "Whether the current scrape acquired the state lock and persisted state (1) or skipped persistence (0).",
+        "Whether the current scrape acquired the state lock and successfully persisted state (1) or skipped/failed persistence (0).",
     ),
     "expressvpn_metrics_last_scrape_timestamp_seconds": (
         "gauge",
@@ -566,6 +566,7 @@ def write_state_atomic(state):
         pass
     fd = None
     tmp_path = None
+    success = False
     try:
         fd, tmp_path = tempfile.mkstemp(prefix=".expressvpn-metrics-", suffix=".tmp", dir=parent)
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
@@ -579,6 +580,7 @@ def write_state_atomic(state):
             pass
         os.replace(tmp_path, STATE_FILE)
         tmp_path = None
+        success = True
         try:
             dir_fd = os.open(parent, os.O_RDONLY)
             try:
@@ -588,7 +590,7 @@ def write_state_atomic(state):
         except OSError:
             pass
     except OSError:
-        pass
+        success = False
     finally:
         if fd is not None:
             try:
@@ -600,6 +602,7 @@ def write_state_atomic(state):
                 os.unlink(tmp_path)
             except OSError:
                 pass
+    return success
 
 
 def run_ctl(args, stats=None):
@@ -689,6 +692,7 @@ def interface_is_up(base_path):
 def render_metrics(lock_acquired=False):
     scrape_started = time.monotonic()
     state = load_state()
+    persisted_ctl_errors = state["ctl_errors_total"]
     now_ts = int(time.time())
     metrics_stats = {"ctl_errors": 0}
 
@@ -711,7 +715,8 @@ def render_metrics(lock_acquired=False):
     if not connected_server_label:
         connected_server_label = server_label
 
-    state["ctl_errors_total"] += metrics_stats["ctl_errors"]
+    if lock_acquired:
+        state["ctl_errors_total"] = persisted_ctl_errors + metrics_stats["ctl_errors"]
 
     # Update stateful counters and timestamps (persisted only by lock owner).
     if connection_state:
@@ -987,10 +992,23 @@ def render_metrics(lock_acquired=False):
         )
 
     scrape_duration = max(0.0, time.monotonic() - scrape_started)
+    self_meta = {
+        "persisted_ctl_errors": persisted_ctl_errors,
+        "current_ctl_errors": metrics_stats["ctl_errors"],
+        "scrape_duration": scrape_duration,
+        "now_ts": now_ts,
+    }
+    return state, lines, self_meta
+
+
+def append_self_metrics(lines, *, persisted_ctl_errors, current_ctl_errors, persisted, scrape_duration, now_ts):
+    # Only report increments that were durably written by this scrape; otherwise
+    # use the last persisted total so counter values never move backwards.
+    ctl_errors_total = persisted_ctl_errors + (current_ctl_errors if persisted else 0)
     lines.extend(
         metric_block(
             "expressvpn_metrics_ctl_errors_total",
-            [f"expressvpn_metrics_ctl_errors_total {state['ctl_errors_total']}"],
+            [f"expressvpn_metrics_ctl_errors_total {ctl_errors_total}"],
         )
     )
     lines.extend(
@@ -1002,7 +1020,7 @@ def render_metrics(lock_acquired=False):
     lines.extend(
         metric_block(
             "expressvpn_metrics_state_lock_acquired",
-            [f"expressvpn_metrics_state_lock_acquired {1 if lock_acquired else 0}"],
+            [f"expressvpn_metrics_state_lock_acquired {1 if persisted else 0}"],
         )
     )
     lines.extend(
@@ -1011,8 +1029,6 @@ def render_metrics(lock_acquired=False):
             [f"expressvpn_metrics_last_scrape_timestamp_seconds {now_ts}"],
         )
     )
-
-    return state, lines
 
 
 def main():
@@ -1031,9 +1047,18 @@ def main():
     token = None
     try:
         acquired, token = acquire_lock()
-        state, lines = render_metrics(lock_acquired=acquired)
+        state, lines, self_meta = render_metrics(lock_acquired=acquired)
+        persisted = False
         if acquired:
-            write_state_atomic(state)
+            persisted = write_state_atomic(state)
+        append_self_metrics(
+            lines,
+            persisted_ctl_errors=self_meta["persisted_ctl_errors"],
+            current_ctl_errors=self_meta["current_ctl_errors"],
+            persisted=persisted,
+            scrape_duration=self_meta["scrape_duration"],
+            now_ts=self_meta["now_ts"],
+        )
         body = "Content-Type: text/plain; version=0.0.4\n\n" + "\n".join(lines) + "\n"
         sys.stdout.write(body)
         sys.stdout.flush()
