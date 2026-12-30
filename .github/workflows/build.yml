@@ -47,6 +47,7 @@ jobs:
           python3 tests/supervisor_lifecycle_test.py -v
           python3 tests/control_api_test.py -v
           python3 tests/docs_alignment_test.py -v
+          python3 tests/dashboard_test.py -v
 
   build-and-smoke:
     name: ${{ matrix.platform }}

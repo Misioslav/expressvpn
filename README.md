@@ -460,7 +460,7 @@ scrape_configs:
 
 ### Grafana dashboard
 
-An example dashboard is provided at [`example/expressvpn-grafana-dashboard.json`](example/expressvpn-grafana-dashboard.json). Import it into Grafana and select your Prometheus datasource.
+An example dashboard is provided at [`example/expressvpn-grafana-dashboard.json`](example/expressvpn-grafana-dashboard.json). Import it into Grafana (for example via **Dashboards → Import**) and choose your Prometheus datasource with the `datasource` variable; the `job` and `instance` variables filter the scraped target. Rate and range panels use Prometheus `rate(...[$__rate_interval])` and `increase(...[$__range])` instead of exporter-side `*_bytes_per_second` samples, so configure a sensible Prometheus `scrape_interval` (for example 15s–30s) and let Grafana choose `$__rate_interval`. The dashboard is exported with Grafana 12.2 (schemaVersion 42); older Grafana versions may need minor field adjustments.
 
 ## Healthcheck
 
