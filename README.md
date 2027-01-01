@@ -2,12 +2,12 @@
 
 A containerized ExpressVPN client with a supervised runtime, optional SOCKS5 proxy, Prometheus metrics, a hardened control API and healthcheck integration. It is based on [polkaned/expressvpn](https://github.com/polkaned/dockerfiles/tree/master/expressvpn) with updated automation and safety fixes.
 
-> **Upgrading?** Review [Security fixes and migration notes](#security-fixes-and-migration-notes) before replacing an existing container, especially if you rely on the control API or pass a custom command.
+> **Upgrading?** Review [Migration notes](#migration-notes) before replacing an existing container, especially if you rely on the control API or pass a custom command.
 
 ## Contents
 
 - [Features](#features)
-- [Security fixes and migration notes](#security-fixes-and-migration-notes)
+- [Migration notes](#migration-notes)
 - [Images and architectures](#images-and-architectures)
 - [Quick start](#quick-start)
 - [Configuration](#configuration)
@@ -25,7 +25,7 @@ A containerized ExpressVPN client with a supervised runtime, optional SOCKS5 pro
 
 ## Features
 
-- ExpressVPN `14.4.0.16799` Linux client (`expressvpnctl`) with headless activation.
+- ExpressVPN `14.4.2.17606` Linux client (`expressvpnctl`) with headless activation.
 - Python 3 standard-library supervisor for startup, VPN reconnection, child-service health and graceful shutdown.
 - Protocol selection with validation and unnumbered-region fallback (`usa-new-york` → `usa-new-york-1`).
 - Network Lock with optional LAN access, routed LAN CIDRs and DNS resolver whitelisting.
@@ -35,19 +35,15 @@ A containerized ExpressVPN client with a supervised runtime, optional SOCKS5 pro
 - Healthcheck with optional DDNS/static-IP comparison and healthchecks.io notifications.
 - Built on `debian:trixie-slim` for `linux/amd64` and experimental `linux/arm64`.
 
-## Security fixes and migration notes
+## Migration notes
 
-This runtime hardens behavior that previously failed open or degraded silently:
+Review these behavior changes before replacing an existing container:
 
-- **Control API fails closed.** Enabling `CONTROL_SERVER=on` without a valid `AUTH_CONFIG` or `CONTROL_AUTH_TYPE` returns `500` JSON configuration errors instead of allowing anonymous access. Missing files, malformed TOML, empty roles, unknown auth types and missing credentials all fail closed. Anonymous access requires the explicit `CONTROL_AUTH_TYPE=none` opt-in or an `auth = "none"` TOML role, scoped with `routes` (or explicit `routes = ["*"]` / `CONTROL_AUTH_ROUTES="*"`).
-- **Role routes fail closed.** Omitting `routes` or setting `routes = []` in a TOML role—or leaving `CONTROL_AUTH_ROUTES` unset or empty for environment-backed auth—no longer grants unrestricted access; it denies all routes with `403` JSON. Existing configs that relied on implicit wildcard access must explicitly set `routes = ["*"]` (or `CONTROL_AUTH_ROUTES="*"`) or list the exact `"METHOD /path"` entries they need.
-- **Request validation.** Malformed or invalid JSON returns `400` JSON; oversized bodies return `413`; forbidden routes return `403`; unknown paths return `404` and unsupported methods return `405` once the request is permitted by the matched role; helper failures return `500`/`502` JSON instead of an empty `200 OK`.
-- **SOCKS5 validation and secrecy.** Half-configured credentials, `SOCKS_AUTH_ONCE=true` or `SOCKS_WHITELIST` without credentials, and invalid `SOCKS_PORT` values stop startup. With credentials, `microsocks` runs with `-0` argv scrubbing; credentials are not written to logs, metrics or state.
-- **Healthcheck auth header.** An empty or unset `BEARER` omits the Authorization header entirely when calling `ipinfo.io`; healthchecks.io notifications never include it.
-- **Report-only healthcheck.** On a public IP match, the healthcheck notifies `/fail` when `HEALTHCHECK` is set and exits `1` without calling `expressvpnctl` or writing desired state; the supervisor and control API remain the sole owner of VPN connection state.
-- **Metrics lock recovery.** Stale locks are recovered, state is replaced atomically, concurrent scrapes are serialized, and a missing or corrupt state file resets counters and rates to `0`.
-- **Configurable metrics bind and plain-text transport.** The built-in control API (`CONTROL_IP=0.0.0.0`), SOCKS5 proxy (`SOCKS_IP=0.0.0.0`) and Prometheus metrics endpoint (`METRICS_IP=0.0.0.0`) keep their existing all-interface defaults for compatibility and serve plain HTTP/SOCKS without TLS. Expose only the ports you need, restrict bind addresses when sharing a host or network namespace, and place an external TLS-terminating reverse proxy in front of HTTP endpoints on untrusted networks.
-- **Safe build cleanup.** `CLEANUP` only removes the just-loaded image and/or prunes buildx cache when selected; it never performs a system-wide prune or removes volumes.
+- **Control API authentication is required.** Enabling `CONTROL_SERVER=on` without a valid `AUTH_CONFIG` or `CONTROL_AUTH_TYPE` now fails closed with `500` JSON configuration errors. Anonymous access requires the explicit `CONTROL_AUTH_TYPE=none` opt-in or an `auth = "none"` TOML role, scoped with `routes` (or explicit `routes = ["*"]` / `CONTROL_AUTH_ROUTES="*"`).
+- **Role routes are explicit.** Omitting `routes` or setting `routes = []` in a TOML role—or leaving `CONTROL_AUTH_ROUTES` unset or empty for environment-backed auth—now denies all routes with `403` JSON. Existing configs that relied on implicit wildcard access must explicitly set `routes = ["*"]` (or `CONTROL_AUTH_ROUTES="*"`) or list the exact `"METHOD /path"` entries they need.
+- **SOCKS5 configuration is validated at startup.** Half-configured credentials, `SOCKS_AUTH_ONCE=true` or `SOCKS_WHITELIST` without credentials, and invalid `SOCKS_PORT` values stop startup.
+- **Healthcheck is report-only.** On a public IP match, the healthcheck notifies `/fail` when `HEALTHCHECK` is set and exits `1` without calling `expressvpnctl` or writing desired state; the supervisor and control API remain the sole owner of VPN connection state.
+- **`CLEANUP` is scoped.** `CLEANUP` only removes the just-loaded image and/or prunes buildx cache when selected; it no longer performs a system-wide prune or removes volumes.
 
 See [Building](#building) for the `CLEANUP` options.
 
@@ -55,8 +51,8 @@ See [Building](#building) for the `CLEANUP` options.
 
 | Platform | Tags |
 | :--- | :--- |
-| `linux/amd64` | `misioslav/expressvpn:latest`, `misioslav/expressvpn:14.4.0.16799` |
-| `linux/arm64` (experimental) | `misioslav/expressvpn:latest-arm64`, `misioslav/expressvpn:14.4.0.16799-arm64` |
+| `linux/amd64` | `misioslav/expressvpn:latest`, `misioslav/expressvpn:14.4.2.17606` |
+| `linux/arm64` (experimental) | `misioslav/expressvpn:latest-arm64`, `misioslav/expressvpn:14.4.2.17606-arm64` |
 
 Both architectures use the same `Dockerfile` and official upstream ExpressVPN and `cloudflare-speed-cli` payloads. The two tag sets are independent: publishing an ARM64 image does not replace or overwrite the amd64 tags. Only 64-bit ARM is supported; 32-bit ARM (`armhf` / `linux/arm/v7`) is not supported because upstream does not provide those binaries.
 
@@ -542,33 +538,33 @@ The supervisor logs a hint and falls back to the `socat` metrics server. If bind
 
 ## Building
 
-Supported platforms are `linux/amd64` and `linux/arm64` (64-bit ARM only; 32-bit ARM is not supported because upstream ExpressVPN and `cloudflare-speed-cli` payloads do not provide those builds). Pinned upstream versions, commit SHAs and checksums are defined in `Dockerfile` and verified by `tests/provenance_test.sh`.
+Supported platforms are `linux/amd64` and `linux/arm64` (64-bit ARM only; 32-bit ARM is not supported because upstream ExpressVPN and `cloudflare-speed-cli` payloads do not provide those builds). Pinned upstream versions, commit SHAs and checksums are defined in `Dockerfile` and verified with `sha256sum -c -` during the image build.
 
 `expressbuild.sh` loads one image for the host architecture by default:
 
 ```bash
-./expressbuild.sh 14.4.0.16799 test-repo
+./expressbuild.sh 14.4.2.17606 test-repo
 ```
 
 Choose a platform explicitly with `PLATFORMS` or the optional fifth argument:
 
 ```bash
-./expressbuild.sh 14.4.0.16799 test-repo latest load linux/arm64
-PLATFORMS=linux/amd64 ./expressbuild.sh 14.4.0.16799 test-repo latest load
+./expressbuild.sh 14.4.2.17606 test-repo latest load linux/arm64
+PLATFORMS=linux/amd64 ./expressbuild.sh 14.4.2.17606 test-repo latest load
 ```
 
 Push the `linux/amd64` image (default push target; keeps the existing `latest` and version tags):
 
 ```bash
-./expressbuild.sh 14.4.0.16799 test-repo latest push
-./expressbuild.sh 14.4.0.16799 test-repo 14.4.0.16799 push
+./expressbuild.sh 14.4.2.17606 test-repo latest push
+./expressbuild.sh 14.4.2.17606 test-repo 14.4.2.17606 push
 ```
 
 Push the separate `linux/arm64` image under its own `-arm64` tags:
 
 ```bash
-PLATFORMS=linux/arm64 ./expressbuild.sh 14.4.0.16799 test-repo latest-arm64 push
-PLATFORMS=linux/arm64 ./expressbuild.sh 14.4.0.16799 test-repo 14.4.0.16799-arm64 push
+PLATFORMS=linux/arm64 ./expressbuild.sh 14.4.2.17606 test-repo latest-arm64 push
+PLATFORMS=linux/arm64 ./expressbuild.sh 14.4.2.17606 test-repo 14.4.2.17606-arm64 push
 ```
 
 Both tag sets coexist in the registry. The fifth argument takes precedence over `PLATFORMS`; `load` accepts only one platform. `CLEANUP` controls optional post-build cleanup:
@@ -581,7 +577,7 @@ Both tag sets coexist in the registry. The fifth argument takes precedence over 
 `CLEANUP` never runs a system-wide prune and never removes volumes. Explicitly requesting both platforms builds one multi-architecture manifest under a single tag:
 
 ```bash
-PLATFORMS=linux/amd64,linux/arm64 ./expressbuild.sh 14.4.0.16799 test-repo latest push
+PLATFORMS=linux/amd64,linux/arm64 ./expressbuild.sh 14.4.2.17606 test-repo latest push
 ```
 
 The active Docker buildx builder must support every requested platform. On hosts that need to test the other architecture locally, install QEMU/binfmt and use a `docker-container` builder:
@@ -593,26 +589,9 @@ docker buildx build --platform linux/arm64 -t local/expressvpn:arm64 --load .
 bash scripts/smoke-test.sh local/expressvpn:arm64 linux/arm64
 ```
 
-`scripts/smoke-test.sh <image> <platform> [expressvpn-version]` verifies architecture, ELF machine types, pinned binaries, shared libraries, shell syntax, ExpressVPN service startup and the expected version. It does not need an ExpressVPN account, credentials or `/dev/net/tun`. CI runs it on `linux/amd64` (`ubuntu-latest`) and `linux/arm64` (`ubuntu-24.04-arm`); if the native ARM64 runner is unavailable, enable QEMU (`docker/setup-qemu-action@v3` with `platforms: arm64`) before the same build and smoke-test commands.
+`scripts/smoke-test.sh <image> <platform> [expressvpn-version]` verifies architecture, ELF machine types, pinned binaries, shared libraries, shell syntax, ExpressVPN service startup and the expected version. It does not need an ExpressVPN account, credentials or `/dev/net/tun`.
 
-Automated CI tests are credential-free. Manual end-to-end verification requires a real host with an ExpressVPN account, `/dev/net/tun`, and `NET_ADMIN`.
-
-Run the local runtime test suites with:
-
-```bash
-bash tests/healthcheck_test.sh
-bash tests/metrics_test.sh
-bash tests/provenance_test.sh
-bash tests/runtime_characterization_test.sh
-bash tests/expressbuild_test.sh
-bash tests/smoke_test_test.sh
-python3 tests/network_rules_test.py -v
-python3 tests/socks_integration_test.py -v
-python3 tests/supervisor_lifecycle_test.py -v
-python3 tests/control_api_test.py -v
-python3 tests/metrics_test.py -v
-python3 tests/docs_alignment_test.py -v
-```
+Manual end-to-end verification requires a real host with an ExpressVPN account, `/dev/net/tun`, and `NET_ADMIN`.
 
 ## Download
 
@@ -624,5 +603,5 @@ For the experimental ARM64 image:
 
 ```bash
 docker pull misioslav/expressvpn:latest-arm64
-docker pull misioslav/expressvpn:14.4.0.16799-arm64
+docker pull misioslav/expressvpn:14.4.2.17606-arm64
 ```

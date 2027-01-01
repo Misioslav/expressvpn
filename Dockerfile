@@ -49,7 +49,8 @@ ENV CODE="code" \
     SOCKS_WHITELIST=""
 
 ARG TARGETARCH
-ARG EXPRESSVPN_VERSION="14.4.0.16799"
+ARG EXPRESSVPN_VERSION="14.4.2.17606"
+ARG EXPRESSVPN_SHA256="47be9e798084dbab3107d183d5250106960d0b29ae61e3674daea39537854013"
 ARG EXPRESSVPN_RUN_URL="https://www.expressvpn.works/clients/linux/expressvpn-linux-universal-${EXPRESSVPN_VERSION}_release.run"
 ARG CLOUDFLARE_SPEED_CLI_VERSION="1.1.0"
 ARG CLOUDFLARE_SPEED_CLI_SHA256_AMD64="d7e2fedc0e2a2fa495e07dbf7bc4dbeb10b35e22acc9d0a894a8de756065f59a"
@@ -78,6 +79,7 @@ RUN set -eux; \
         python3-tomli \
         xz-utils; \
     curl -fsSL "${EXPRESSVPN_RUN_URL}" -o /tmp/expressvpn.run; \
+    echo "${EXPRESSVPN_SHA256}  /tmp/expressvpn.run" | sha256sum -c -; \
     sh /tmp/expressvpn.run --accept --quiet --noprogress -- --no-gui --sysvinit --force-dependencies; \
     rm -f /tmp/expressvpn.run; \
     arch="${TARGETARCH:-$(dpkg --print-architecture)}"; \
