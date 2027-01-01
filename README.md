@@ -202,35 +202,6 @@ Defaults below match the `Dockerfile` defaults or the runtime fallback when a va
 | `SOCKS_HEALTH_CHECK_INTERVAL` | Seconds between SOCKS listener health probes | `5` |
 | `SOCKS_START_TIMEOUT` | Seconds to wait for the SOCKS listener during startup | `3` |
 
-### Advanced runtime tuning
-
-These optional variables tune supervisor behavior and are normally left at their defaults:
-
-| ENV | Description | Default |
-| :--- | :--- | :---: |
-| `DESIRED_STATE_FILE` | Desired-state JSON file shared by the supervisor and control API | `/tmp/expressvpn/desired-state.json` |
-| `CONNECT_TIMEOUT` | Seconds to wait for a connection confirmation | `30` |
-| `CONNECT_POLL_INTERVAL` | Seconds between connection-state polls | `min(2, timeout / 5)` |
-| `SERVICE_RESTART_BACKOFF_BASE` | Initial child-service restart backoff in seconds | `0.5` |
-| `SERVICE_RESTART_MAX_BACKOFF` | Maximum child-service restart backoff in seconds | `15` |
-| `SERVICE_FAILURE_THRESHOLD` | Consecutive child-service failures before marking it unhealthy | `3` |
-| `SERVICE_STABLE_UPTIME` | Seconds a child service must remain up to reset its failure count | `30` |
-| `SHUTDOWN_TIMEOUT` | Seconds to wait for child services during shutdown | `5` |
-
-### Startup and supervision lifecycle
-
-1. The entrypoint is `/bin/bash /expressvpn/start.sh`, which executes the Python 3 supervisor in `files/supervisor.py`. The supervisor uses only the Python standard library.
-2. The supervisor starts the ExpressVPN daemon service, activates `CODE` on first login (using a temporary file removed afterward) and enables `expressvpnctl background enable`. If the session already exists, activation is skipped.
-3. It starts the metrics server when enabled, then validates and sets `PROTOCOL`, disables Network Lock for the initial handshake, applies `ALLOW_LAN`, disables autoconnect, waits briefly for a `smart` location refresh and connects to `SERVER`. Region IDs without a numeric suffix are retried with `-1`; missing regions are retried three times with a short delay.
-4. The initial connection is strict: on timeout the supervisor writes `/tmp/expressvpn/reconnect-failure.flag` and exits non-zero instead of leaving Network Lock enabled without a tunnel. After a confirmed connection it enables autoconnect, applies Network Lock, LAN routes and DNS whitelist rules.
-5. It starts the SOCKS5 proxy and control API when enabled. Each child service (metrics, SOCKS, control API) is monitored; failures are restarted with exponential backoff, and repeated failures mark the service unhealthy. Runtime state is written under `/tmp/expressvpn/` (`supervisor.pid`, `service-health.json`, `desired-state.json`).
-6. The supervision loop checks the daemon and connection every `CONNECTION_CHECK_INTERVAL` seconds. When the tunnel is missing or disconnected and the desired state is connected, it reconnects to the current target, reapplies network rules idempotently and clears the failure flag. After `RECONNECT_FAILURE_THRESHOLD` consecutive failures it writes `reconnect-failure.flag` so the healthcheck reports unhealthy.
-7. On `SIGTERM`/`SIGINT`, the supervisor stops child services, removes runtime state and exits cleanly.
-
-### Custom command override
-
-If arguments are passed to the container (for example `command: /bin/bash` with `stdin_open: true` and `tty: true`), the supervisor still performs activation, connection setup and starts the supervision loop in a background thread, then runs your command in the foreground. Signals are forwarded and the supervision thread is stopped when your command exits. This keeps interactive shells and custom wrappers usable without losing reconnect supervision.
-
 ## Protocols
 
 Supported `PROTOCOL` values:
@@ -302,23 +273,10 @@ Enable the API with `CONTROL_SERVER=on`, `CONTROL_IP=0.0.0.0` and `CONTROL_PORT=
 
 Notes:
 
-- `/v1/dnsleak` runs the bundled `/expressvpn/dnsleaktest.sh` (from [`macvk/dnsleaktest`](https://github.com/macvk/dnsleaktest)) with `DNS_LEAK_TIMEOUT` and returns parsed DNS servers, IP info and conclusion. Failures or invalid output return `502` JSON with `error`, `raw_output` and `timestamp`.
-- `/v1/speedtest` runs [`cloudflare-speed-cli`](https://github.com/kavehtehrani/cloudflare-speed-cli) (`--json`) with `CLOUDFLARE_SPEED_TIMEOUT`. A missing binary returns `500`; failures or invalid JSON return `502` JSON.
-- `/v1/ip` uses `BEARER` when set and falls back to unauthenticated `https://ipinfo.io/ip`; fields other than `ip` may be empty when only the fallback is used.
-- `/v1/status` reports the `ip` field from `expressvpnctl get vpnip`. Depending on the client/daemon version this can be `"Unknown"` even while the tunnel is connected; use `/v1/ip` or `/v1/publicip/ip` to check the egress address.
-- `POST /v1/connect` defaults to `smart` when the body is empty; a supplied `server` must be a string. A successful connect returns `200` and the resolved region name; a failed connect returns `502`. After a successful connect, the control server reasserts the configured IPv4 `WHITELIST_DNS` chain (`xvpn_dns_ip_exceptions`) at `iptables` `OUTPUT` rule 1 while holding the shared control lock so ExpressVPN cannot leave it shadowed behind its own `OUTPUT` chain.
-- `POST /v1/vpn/settings` performs partial updates using a JSON object containing any subset of `protocol`, `region` and `allow_lan` (boolean `true`/`false` or case-insensitive string `"true"`/`"false"`). Omitted fields (as well as `null` or empty-string `protocol`/`region`) are left unchanged; unknown fields are ignored, and requests with no supported setting return `400`. All supplied fields are validated before any `expressvpnctl set` call, so any invalid field returns `400` (`{"success":false,"error":"..."}`) with zero `expressvpnctl set` calls and no change to `desired-state.json`. Valid fields are applied in order (`protocol`, `region`, `allow_lan`) without rollback: full success returns `200` with `{"success":true,"applied":[...],"region":"..."}` (`region` is `""` when not updated), while any `expressvpnctl set` failure returns `500` with `{"success":false,"errors":[...],"applied":[...]}` and updates `desired-state.json` only for successfully applied `protocol`/`region` changes (`allow_lan` is not stored there).
-- Connect, disconnect and settings updates write `/tmp/expressvpn/desired-state.json` under a file lock using atomic replacement. Control-API connect and disconnect operations also hold a shared control operation lock (`.desired-state.json-control.lock`) so the supervisor defers disconnect enforcement and reconnect ticks until an explicit connect or disconnect completes. The supervisor reads this file so reconnects use the latest requested target, protocol and connected/disconnected state.
-
-### Request and error behavior
-
-All responses use `Content-Type: application/json`. Request parsing is strict and bounded:
-
-- Header names are matched case-insensitively. `Content-Length` must be a single non-negative integer; malformed, negative, duplicate and `Transfer-Encoding` requests are rejected with `400` JSON.
-- Request-line, header-byte, header-count and body sizes are bounded by `CONTROL_MAX_*`. Oversized bodies return `413` JSON; malformed requests return `400` JSON without crashing the handler.
-- Authentication and route authorization run before method/path dispatch. A request for a route not permitted by any matching role (including an unknown path or unsupported method under a restricted allowlist) returns `403` JSON. Once a request is permitted by a role or explicit anonymous mode, unknown paths return `404` JSON and known paths with an unsupported method return `405` JSON.
-- Handler and helper failures return JSON with an appropriate `400`/`500`/`502` status rather than an empty `200 OK`.
-- Request logs include only the method, path and HTTP version; passwords, API keys and authorization headers are never logged.
+- `/v1/dnsleak` and `/v1/speedtest` run the bundled scripts with `DNS_LEAK_TIMEOUT` and `CLOUDFLARE_SPEED_TIMEOUT`; failures return `500`/`502` JSON.
+- `/v1/ip` uses `BEARER` when set and otherwise falls back to `https://ipinfo.io/ip`.
+- `/v1/status` `ip` may be `"Unknown"` while connected; use `/v1/ip` or `/v1/publicip/ip` for the egress address.
+- `POST /v1/connect` defaults to `smart`; `POST /v1/vpn/settings` accepts partial `protocol`, `region` and `allow_lan` updates, validates before applying, and returns `400` on invalid input. Connect, disconnect and settings changes persist in `/tmp/expressvpn/desired-state.json`.
 
 ### Authentication
 
@@ -401,24 +359,12 @@ curl -X POST -u admin:changeme http://localhost:8000/v1/disconnect
 
 ## Prometheus metrics
 
-Enable with `METRICS_PROMETHEUS=on`.
+Enable with `METRICS_PROMETHEUS=on`. Metrics are served on `METRICS_IP:METRICS_PORT` at the configured path (the fallback server also accepts `/metrics` as an alias). The endpoint is plain HTTP without authentication; expose only needed ports and use an external TLS-terminating reverse proxy on untrusted networks.
 
 - `METRICS_IP` defaults to `0.0.0.0` and must be a valid IPv4 or IPv6 address literal without a zone identifier; invalid values stop startup.
 - `METRICS_PORT` defaults to `9797`.
 - `METRICS_PATH` defaults to `/metrics.cgi` and must be an absolute path ending in `.cgi` (no `..`, `.`, or empty segments, `?`, `#`, `\`, or control characters, and symlinks/hardlinks cannot escape `/expressvpn/www` or collide with `/expressvpn/metrics.cgi`); startup fails with a clear error otherwise.
 - `METRICS_VPN_IF` overrides automatic VPN interface detection (`tun0`, then the first `tun*` interface reported by `ip -o link show`).
-
-### Server behavior and state
-
-The primary server is `busybox httpd`, listening on `METRICS_IP:METRICS_PORT` (plain HTTP; IPv6 addresses are formatted as `[METRICS_IP]:METRICS_PORT`) and serving the configured path. If `httpd` cannot start or bind, the supervisor falls back to a `socat`-fronted `metrics-server.sh` on the same bind address and port (`TCP6-LISTEN` with `bind=[addr]` for specific IPv6 addresses) that serves the configured path and also accepts `/metrics` (optionally with a query string) as an alias. Both servers return `405` for non-GET requests and `404` for unknown paths. Because metrics are served over plain HTTP without authentication or TLS, expose only needed ports, restrict `METRICS_IP` and port publishing, and terminate TLS at an external reverse proxy if scraping across untrusted networks.
-
-Scrape state is stored atomically in `/tmp/expressvpn-metrics.state` and serialized with `/tmp/expressvpn-metrics.lock`. Stale locks from dead owners (or older than 30 seconds) are recovered safely, and concurrent scrapes do not corrupt state. The exporter emits Prometheus text format 0.0.4 with `# HELP` and `# TYPE` metadata for every exported metric family (counters for `*_total`, gauges otherwise). Label values escape backslashes, newlines and double quotes. Network byte and packet counters are exported as raw cumulative counters; compute rates in PromQL (for example `rate(expressvpn_network_rx_bytes_total[$__rate_interval])` and `rate(expressvpn_network_tx_bytes_total[$__rate_interval])`) so counter resets and missed scrapes are handled by Prometheus. Legacy state files from older exporters load with safe defaults.
-
-`expressvpn_vpn_interface_up` uses Linux sysfs signals: it is `1` when `operstate` is `up`, or when `operstate` is `unknown`/missing and `carrier` is `1` (or `flags` has `IFF_UP` and carrier is not `0`). Linux TUN devices often report `operstate` as `unknown` while operational. When no VPN interface is detected, the exporter emits `expressvpn_vpn_interface_info{interface=""} 0`, `expressvpn_vpn_interface_up{interface=""} 0` and `expressvpn_vpn_interface_mtu_bytes{interface=""} 0` instead of the full interface metric set.
-
-Supervisor health signals are exported from `/tmp/expressvpn/service-health.json` and `/tmp/expressvpn/reconnect-failure.flag`. Only whitelisted scalar fields are exported (no paths, error strings, targets or arbitrary values): overall health, VPN desired/connected state and consecutive failures, per-service `expressvpn_service_health{service}`, `expressvpn_service_running{service}` and `expressvpn_service_consecutive_failures{service}` for the services `vpn_daemon`, `metrics`, `socks` and `control_server`, the health report timestamp, and `expressvpn_reconnect_failure_flag` (`1` when the failure flag file exists). If the health file is missing, unreadable or malformed, these metrics deterministically report `0` (timestamp `0`) and the scrape still succeeds.
-
-Exporter self-health metrics: `expressvpn_metrics_ctl_errors_total` counts `expressvpnctl` invocation errors and timeouts (persisted in scrape state by the lock-owning scrape), `expressvpn_metrics_scrape_duration_seconds` reports the current scrape render duration, `expressvpn_metrics_state_lock_acquired` is `1` when this scrape acquired the state lock and successfully persisted state or `0` when state persistence was skipped (another live scrape holds the lock) or failed, and `expressvpn_metrics_last_scrape_timestamp_seconds` reports the scrape Unix timestamp. Exported counter values reflect durably persisted increments so concurrent scrapes cannot cause artificial counter resets.
 
 ### Exported metrics
 
