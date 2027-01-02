@@ -1,0 +1,81 @@
+blueprint:
+  name: ExpressVPN disconnected
+  description: >-
+    Runs your actions, and optionally reconnects, when the ExpressVPN container
+    has reported the VPN as disconnected for a while. Does nothing while the
+    VPN is paused by a deliberate disconnect, or while the paused sensor has no
+    known state. Reconnecting uses
+    rest_command.expressvpn_connect from the ExpressVPN package.
+  domain: automation
+  input:
+    connected_entity:
+      name: VPN connected sensor
+      description: The binary sensor that is on while the VPN is connected.
+      default: binary_sensor.expressvpn_connected
+      selector:
+        entity:
+          filter:
+            - domain: binary_sensor
+    paused_entity:
+      name: VPN paused sensor
+      description: The binary sensor that is on while a disconnect is deliberate.
+      default: binary_sensor.expressvpn_paused
+      selector:
+        entity:
+          filter:
+            - domain: binary_sensor
+    duration:
+      name: Disconnected for
+      description: How long the VPN has to stay disconnected before acting.
+      default:
+        minutes: 5
+      selector:
+        duration:
+    reconnect:
+      name: Reconnect
+      description: Ask the container to reconnect.
+      default: true
+      selector:
+        boolean:
+    server:
+      name: Region
+      description: Region to reconnect to. Leave empty to use the current region.
+      default: ""
+      selector:
+        text:
+    actions:
+      name: Actions
+      description: Anything else to run, such as sending a notification.
+      default: []
+      selector:
+        action:
+
+mode: single
+max_exceeded: silent
+
+triggers:
+  - trigger: state
+    entity_id: !input connected_entity
+    to: "off"
+    for: !input duration
+
+variables:
+  paused_entity: !input paused_entity
+  reconnect: !input reconnect
+  server: !input server
+
+conditions:
+  - condition: template
+    value_template: "{{ is_state(paused_entity, 'off') }}"
+
+actions:
+  - if:
+      - condition: template
+        value_template: "{{ reconnect }}"
+    then:
+      - action: rest_command.expressvpn_connect
+        continue_on_error: true
+        data:
+          server: >-
+            {{ server or (states('sensor.expressvpn_region') if has_value('sensor.expressvpn_region') else 'smart') }}
+  - sequence: !input actions

@@ -42,7 +42,7 @@ Review these behavior changes before replacing an existing container:
 - **Control API authentication is required.** Enabling `CONTROL_SERVER=on` without a valid `AUTH_CONFIG` or `CONTROL_AUTH_TYPE` now fails closed with `500` JSON configuration errors. Anonymous access requires the explicit `CONTROL_AUTH_TYPE=none` opt-in or an `auth = "none"` TOML role, scoped with `routes` (or explicit `routes = ["*"]` / `CONTROL_AUTH_ROUTES="*"`).
 - **Role routes are explicit.** Omitting `routes` or setting `routes = []` in a TOML role—or leaving `CONTROL_AUTH_ROUTES` unset or empty for environment-backed auth—now denies all routes with `403` JSON. Existing configs that relied on implicit wildcard access must explicitly set `routes = ["*"]` (or `CONTROL_AUTH_ROUTES="*"`) or list the exact `"METHOD /path"` entries they need.
 - **SOCKS5 configuration is validated at startup.** Half-configured credentials, `SOCKS_AUTH_ONCE=true` or `SOCKS_WHITELIST` without credentials, and invalid `SOCKS_PORT` values stop startup.
-- **Healthcheck is report-only.** On a public IP match, the healthcheck notifies `/fail` when `HEALTHCHECK` is set and exits `1` without calling `expressvpnctl` or writing desired state; the supervisor and control API remain the sole owner of VPN connection state.
+- **Healthcheck is report-only.** On a public IP match, invalid/cross-family IP response, `reconnect-failure.flag`, or a fresh unhealthy `/tmp/expressvpn/service-health.json` snapshot, the healthcheck notifies `/fail` when `HEALTHCHECK` is set and exits `1` without calling `expressvpnctl` or writing state files; external calls are bounded by an overall 25-second budget, DDNS/IP checks compare same-family addresses (IPv4 or IPv6), and the supervisor and control API remain the sole owner of VPN connection state.
 - **`CLEANUP` is scoped.** `CLEANUP` only removes the just-loaded image and/or prunes buildx cache when selected; it no longer performs a system-wide prune or removes volumes.
 
 See [Building](#building) for the `CLEANUP` options.
@@ -75,7 +75,7 @@ docker run -d \
   --env=SERVER=smart \
   --env=PROTOCOL=lightwayudp \
   --env=ALLOW_LAN=true \
-  --env=LAN_CIDR=192.168.55.0/24 \
+  --env=LAN_CIDR=192.0.2.0/24 \
   --env=METRICS_PROMETHEUS=on \
   --env=CONTROL_SERVER=on \
   -v expressvpn-state:/opt/expressvpn/etc \
@@ -88,7 +88,7 @@ docker run -d \
 
 - Mount `/opt/expressvpn/etc` as a named volume to keep the ExpressVPN account session across container recreation.
 - Mount the control API auth config at `/expressvpn/config.toml` (or change `AUTH_CONFIG`) when `CONTROL_SERVER=on`. Without it, the control API returns `500` unless you explicitly set `CONTROL_AUTH_TYPE=none`.
-- Ports are optional: remove any publish you do not need. Inbound TCP rules for enabled metrics and control ports are added automatically inside the container.
+- Ports are optional: remove any publish you do not need. Inbound TCP rules for enabled metrics and control ports are added automatically inside the container; they do not allow traffic arriving on a tunnel interface (see [Inbound rules](#inbound-rules-for-metrics-and-control-ports)).
 - All built-in auxiliary services speak plain HTTP or SOCKS5 without built-in TLS and default to binding on `0.0.0.0`. Restrict bind addresses (`CONTROL_IP`, `SOCKS_IP`, `METRICS_IP`) and published host addresses (for example `-p 127.0.0.1:8000:8000`), and use an external TLS-terminating reverse proxy for untrusted networks.
 
 ### Docker Compose
@@ -116,7 +116,7 @@ services:
       - SERVER=smart
       - PROTOCOL=lightwayudp
       - ALLOW_LAN=true
-      - LAN_CIDR=192.168.55.0/24
+      - LAN_CIDR=192.0.2.0/24
       - METRICS_PROMETHEUS=on
       - CONTROL_SERVER=on
       # - WHITELIST_DNS=192.168.1.1,1.1.1.1
@@ -157,6 +157,7 @@ Defaults below match the `Dockerfile` defaults or the runtime fallback when a va
 | ENV | Description | Default |
 | :--- | :--- | :---: |
 | `CODE` | ExpressVPN activation code; only needed for the first login | `code` |
+| `CODE_FILE` | File containing the activation code; preferred over `CODE` (see [Activation code from a file](#activation-code-from-a-file)) | `/run/secrets/expressvpn_code` if present |
 | `SERVER` | ExpressVPN region ID or `smart` | `smart` |
 | `PROTOCOL` | VPN protocol (`auto`, `lightwayudp`, `lightwaytcp`, `openvpnudp`, `openvpntcp`, `wireguard`) | `lightwayudp` |
 | `NETWORK` | Network Lock mode (`on`/`off`; other values are passed to `expressvpnctl set networklock`) | `on` |
@@ -165,6 +166,7 @@ Defaults below match the `Dockerfile` defaults or the runtime fallback when a va
 | `WHITELIST_DNS` | Comma-separated IPv4 DNS servers allowed through `iptables` on UDP/TCP port 53 (IPv6 not managed) | (empty) |
 | `CONNECTION_CHECK_INTERVAL` | Seconds between supervision loop connection checks | `30` |
 | `RECONNECT_FAILURE_THRESHOLD` | Consecutive reconnect failures before writing the failure flag | `3` |
+| `TUNNEL_VALIDATION_ATTEMPTS` | Connect attempts before a tunnel is declared failed (`1`-`10`) | `2` |
 | `DDNS` | Domain to resolve and compare with the ExpressVPN public IP | (unset) |
 | `IP` | Static IP to compare with the ExpressVPN public IP | (unset) |
 | `BEARER` | ipinfo.io token used by the healthcheck and `/v1/ip` | (empty) |
@@ -173,7 +175,7 @@ Defaults below match the `Dockerfile` defaults or the runtime fallback when a va
 | `METRICS_IP` | Metrics bind address (IPv4 or IPv6 literal, plain HTTP) | `0.0.0.0` |
 | `METRICS_PORT` | Metrics listen port | `9797` |
 | `METRICS_PATH` | Metrics path; must be an absolute path ending in `.cgi` (no `..`, `.`, or empty segments, `?`, `#`, `\`, or control characters) | `/metrics.cgi` |
-| `METRICS_VPN_IF` | Override automatic `tun0` / first `tun*` interface detection | (auto) |
+| `METRICS_VPN_IF` | Override automatic `tun*` / `wg*` interface detection | (auto) |
 | `CONTROL_SERVER` | Enable the control API (`on`/`off`) | `off` |
 | `CONTROL_IP` | Control API bind address (plain HTTP) | `0.0.0.0` |
 | `CONTROL_PORT` | Control API port | `8000` |
@@ -224,6 +226,14 @@ An unsupported value stops startup with a clear log message.
 
 All three rule sets are reapplied after reconnects without creating duplicate iptables rules or routes.
 
+### Inbound rules for metrics and control ports
+
+When the metrics or control server is enabled, its TCP port is accepted in the IPv4 `iptables` chain `xvpn_inbound`, attached at `INPUT` position 1. The chain returns traffic from `tun*` and `wg*` interfaces before any accept rule, so these rules never allow connections arriving through the tunnel. They do not drop such connections either: the remaining `INPUT` rules and policy still apply. The SOCKS5 port is not covered by this chain.
+
+### Tunnel validation
+
+A connection counts as up only when the client reports `Connected` and a `tun*` or `wg*` interface exists. After a connect or reconnect, the supervisor waits up to `CONNECT_TIMEOUT` seconds for both, then disconnects and retries, up to `TUNNEL_VALIDATION_ATTEMPTS` attempts in total. A failed reconnect counts once towards `RECONNECT_FAILURE_THRESHOLD`. Disconnecting between attempts can lift Network Lock until the next connection.
+
 ### IPv6 and shared network namespace scope
 
 - **IPv4 DNS whitelist only:** `WHITELIST_DNS` manages IPv4 `iptables` rules only (UDP/TCP port 53). IPv6 DNS whitelisting is not managed or guaranteed, and this runtime does not configure `ip6tables`.
@@ -248,6 +258,8 @@ Security and validation details:
 - The SOCKS listener is TCP-probed every `SOCKS_HEALTH_CHECK_INTERVAL` seconds and restarted with backoff if it stops responding. Startup waits up to `SOCKS_START_TIMEOUT` seconds for the listener.
 - SOCKS5 itself is unencrypted and the default bind address `SOCKS_IP=0.0.0.0` is reachable wherever the port is published or shared. Expose only needed ports, restrict `SOCKS_IP` and port publishing, and avoid exposing SOCKS5 directly on untrusted networks (use an encrypted tunnel or proxy).
 
+For an authenticated HTTP proxy that forwards through a loopback-only SOCKS5 listener in the shared network namespace, see the hardened example in [`example/http-proxy/`](example/http-proxy/).
+
 ## Control server API
 
 Enable the API with `CONTROL_SERVER=on`, `CONTROL_IP=0.0.0.0` and `CONTROL_PORT=8000`. Authentication is fail-closed by default. The built-in API serves plain HTTP without TLS; expose only needed ports, restrict `CONTROL_IP` and port publishing, and place an external TLS-terminating reverse proxy (for example Caddy, nginx or Traefik) in front of it on untrusted networks.
@@ -256,8 +268,9 @@ Enable the API with `CONTROL_SERVER=on`, `CONTROL_IP=0.0.0.0` and `CONTROL_PORT=
 
 | Method | Path | Description |
 | :--- | :--- | :--- |
-| GET | /v1/status | Connection status, server, reported VPN IP and raw status |
-| GET | /v1/vpn/status | VPN status (`running` or `stopped`) |
+| GET | /v1/status | Connection status, server, reported VPN IP, raw status and `paused` |
+| GET | /v1/vpn/status | VPN status (`running` or `stopped`) and `paused` |
+| PUT | /v1/vpn/status | Gluetun-compatible start/stop with JSON body `{"status":"running"}` or `{"status":"stopped"}` |
 | GET | /v1/vpn/settings | Current protocol, region and `allow_lan` setting |
 | POST | /v1/vpn/settings | Update `protocol`, `region` and/or `allow_lan` |
 | GET | /v1/servers | List available regions from `expressvpnctl get regions` |
@@ -273,6 +286,8 @@ Enable the API with `CONTROL_SERVER=on`, `CONTROL_IP=0.0.0.0` and `CONTROL_PORT=
 
 Notes:
 
+- `paused` is `true` after a deliberate disconnect (`POST /v1/disconnect` or `"status":"stopped"`), which also stops automatic reconnection until the next connect; otherwise it is `false`, including while the VPN is down unexpectedly.
+- `PUT /v1/vpn/status` with `running` connects to the last requested region (falling back to `SERVER`, then `smart`); `stopped` behaves like `POST /v1/disconnect`. Success returns `{"outcome":"running"}` or `{"outcome":"stopped"}`, any other body returns `400`, and a failed operation returns `502`.
 - `/v1/dnsleak` and `/v1/speedtest` run the bundled scripts with `DNS_LEAK_TIMEOUT` and `CLOUDFLARE_SPEED_TIMEOUT`; failures return `500`/`502` JSON.
 - `/v1/ip` uses `BEARER` when set and otherwise falls back to `https://ipinfo.io/ip`.
 - `/v1/status` `ip` may be `"Unknown"` while connected; use `/v1/ip` or `/v1/publicip/ip` for the egress address.
@@ -285,14 +300,14 @@ Mount a TOML config at `/expressvpn/config.toml` (or set `AUTH_CONFIG`). See [`e
 ```toml
 [[roles]]
 name = "admin"
-routes = ["GET /v1/status", "GET /v1/vpn/status", "GET /v1/vpn/settings", "POST /v1/vpn/settings", "GET /v1/servers", "GET /v1/ip", "GET /v1/publicip/ip", "GET /v1/dns", "GET /v1/dns/status", "GET /v1/dnsleak", "GET /v1/speedtest", "GET /v1/health", "POST /v1/connect", "POST /v1/disconnect"]
+routes = ["GET /v1/status", "GET /v1/vpn/status", "PUT /v1/vpn/status", "GET /v1/vpn/settings", "POST /v1/vpn/settings", "GET /v1/servers", "GET /v1/ip", "GET /v1/publicip/ip", "GET /v1/dns", "GET /v1/dns/status", "GET /v1/dnsleak", "GET /v1/speedtest", "GET /v1/health", "POST /v1/connect", "POST /v1/disconnect"]
 auth = "basic"
 username = "admin"
 password = "changeme"
 
 [[roles]]
 name = "api_user"
-routes = ["GET /v1/status", "POST /v1/connect", "POST /v1/disconnect"]
+routes = ["GET /v1/status", "GET /v1/vpn/status", "PUT /v1/vpn/status", "POST /v1/connect", "POST /v1/disconnect"]
 auth = "apikey"
 apikey = "your-secret-api-key"
 
@@ -355,7 +370,31 @@ curl -X POST http://localhost:8000/v1/connect \
   -d '{"server":"germany-frankfurt-1"}'
 
 curl -X POST -u admin:changeme http://localhost:8000/v1/disconnect
+
+curl -X PUT http://localhost:8000/v1/vpn/status \
+  -H "Content-Type: application/json" \
+  -u admin:changeme \
+  -d '{"status":"running"}'
 ```
+
+### Home Assistant
+
+The [`example/homeassistant`](example/homeassistant) directory contains:
+
+- [`packages/expressvpn.yaml`](example/homeassistant/packages/expressvpn.yaml): connection, paused, region and public IP entities; protocol and LAN access controls; connect, disconnect, speed test and DNS leak test actions.
+- [`blueprints/automation/expressvpn/vpn_disconnected.yaml`](example/homeassistant/blueprints/automation/expressvpn/vpn_disconnected.yaml): reacts to, and optionally reconnects after, an unexpected disconnect. It does nothing while the VPN is paused.
+
+1. Enable the control API with an API key role that permits the routes the package calls. Without a TOML config, set `CONTROL_SERVER=on`, `CONTROL_AUTH_TYPE=api_key`, `CONTROL_API_KEY=<key>` and:
+
+   ```text
+   CONTROL_AUTH_ROUTES=GET /v1/status,GET /v1/vpn/settings,POST /v1/vpn/settings,GET /v1/ip,GET /v1/speedtest,GET /v1/dnsleak,POST /v1/connect,POST /v1/disconnect
+   ```
+
+2. Copy the package to `<config>/packages/`, enable [packages](https://www.home-assistant.io/docs/configuration/packages/), and replace `http://expressvpn:8000` with an address Home Assistant can reach.
+3. Add `expressvpn_api_key: <key>` to `secrets.yaml`.
+4. Copy the blueprint to `<config>/blueprints/automation/expressvpn/`, restart Home Assistant and create an automation from it.
+
+The control API is plain HTTP; see the exposure warning above.
 
 ## Prometheus metrics
 
@@ -364,7 +403,7 @@ Enable with `METRICS_PROMETHEUS=on`. Metrics are served on `METRICS_IP:METRICS_P
 - `METRICS_IP` defaults to `0.0.0.0` and must be a valid IPv4 or IPv6 address literal without a zone identifier; invalid values stop startup.
 - `METRICS_PORT` defaults to `9797`.
 - `METRICS_PATH` defaults to `/metrics.cgi` and must be an absolute path ending in `.cgi` (no `..`, `.`, or empty segments, `?`, `#`, `\`, or control characters, and symlinks/hardlinks cannot escape `/expressvpn/www` or collide with `/expressvpn/metrics.cgi`); startup fails with a clear error otherwise.
-- `METRICS_VPN_IF` overrides automatic VPN interface detection (`tun0`, then the first `tun*` interface reported by `ip -o link show`).
+- `METRICS_VPN_IF` overrides automatic VPN interface detection (`tun0`, otherwise the first `tun*` or `wg*` interface in `/sys/class/net`).
 
 ### Exported metrics
 
@@ -421,18 +460,35 @@ An example dashboard is provided at [`example/expressvpn-grafana-dashboard.json`
 
 ## Healthcheck
 
-The Docker `HEALTHCHECK` runs every 2 minutes with a 30-second start period, 10-second timeout and 3 retries by invoking `files/healthcheck.sh`.
+The Docker `HEALTHCHECK` runs every 30 seconds with a 300-second start period, 30-second timeout and 5 retries by invoking `files/healthcheck.sh`.
 
+- Every external call (`getent`, `curl`, `jq`, `python3` and `hc-ping.com` notifications) is wrapped with `timeout` and capped against an overall 25-second script budget (reserving time for `hc-ping.com` when `HEALTHCHECK` is set) so the check finishes comfortably under Docker's 30-second timeout.
 - If `/tmp/expressvpn/reconnect-failure.flag` exists (written after `RECONNECT_FAILURE_THRESHOLD` consecutive reconnect failures), the healthcheck notifies `/fail` when `HEALTHCHECK` is set and exits `1`.
-- Set `DDNS` or `IP` to compare your public address with the ExpressVPN public IP from `https://ipinfo.io`. `DDNS` takes precedence over `IP`. If `DDNS` is set but empty or cannot be resolved, the healthcheck fails.
+- The healthcheck also inspects `/tmp/expressvpn/service-health.json` read-only: if a fresh, valid, non-symlink JSON snapshot reports `"healthy": false`, it notifies `/fail` when `HEALTHCHECK` is set and exits `1`. Missing, invalid, oversized, symlinked, future-dated or stale snapshots are ignored safely without false failures or file mutations.
+- Set `DDNS` or `IP` to compare your public address with the ExpressVPN public IP from `https://ipinfo.io`. `DDNS` takes precedence over `IP`. `DDNS` resolves IPv4 first (`getent ahostsv4`), falling back to IPv6 (`getent ahostsv6`) only when needed; static `IP` values are validated and classified by address family. If `DDNS` is set but empty, invalid or cannot be resolved, or if `IP` is invalid, the healthcheck fails.
+- Comparisons are strictly same-family: `https://ipinfo.io` is queried with `curl -4` for IPv4 targets and `curl -6` for IPv6 targets, addresses are normalized before comparison (so expanded or uppercase IPv6 forms match), and cross-family responses fail instead of falsely reporting healthy.
 - Optional `BEARER` is sent as `Authorization: Bearer` to `ipinfo.io` only. An unset or empty `BEARER` omits the Authorization header entirely, and healthchecks.io notifications never include it.
-- The healthcheck is report-only and never calls `expressvpnctl` or writes `/tmp/expressvpn/desired-state.json`. If the resolved `DDNS`/`IP` equals the ExpressVPN public IP, it notifies `/fail` when `HEALTHCHECK` is set and exits `1`; VPN connection lifecycle remains owned solely by the supervisor and control API.
+- The healthcheck is report-only and never calls `expressvpnctl` or writes flags or `/tmp/expressvpn/desired-state.json`. If the resolved `DDNS`/`IP` equals the ExpressVPN public IP, it notifies `/fail` when `HEALTHCHECK` is set and exits `1`; VPN connection lifecycle remains owned solely by the supervisor and control API.
 - Optional `HEALTHCHECK` is a healthchecks.io ping UUID. Success pings `https://hc-ping.com/<uuid>`; failures ping `/fail`. When unset, no healthchecks.io requests are made.
-- If neither `DDNS` nor `IP` produces an address, the healthcheck exits `0` without external network or `expressvpnctl` calls.
+- If neither `DDNS` nor `IP` produces an address (and neither `reconnect-failure.flag` nor a fresh unhealthy `service-health.json` is present), the healthcheck exits `0` without external network or `expressvpnctl` calls.
 
 ## Session persistence and server selection
 
-`CODE` is only required for the first login. The account session is stored under `/opt/expressvpn/etc`; mount a named volume there so recreating the container preserves it. On subsequent starts the log shows `Already logged in; skipping activation.` and background mode is still enabled.
+The activation code is only required for the first login, but startup still expects one from `CODE_FILE`, the default secret file or `CODE`. The account session is stored under `/opt/expressvpn/etc`; mount a named volume there so recreating the container preserves it. On subsequent starts the log shows `Already logged in; skipping activation.` and background mode is still enabled. Enabling background mode is attempted up to three times; if all attempts fail, the log says so and startup continues.
+
+### Activation code from a file
+
+The code is taken from the first usable source: the file named by `CODE_FILE`, then `/run/secrets/expressvpn_code`, then `CODE`. An unreadable, empty or oversized file is logged and skipped; the code itself is not logged. Both variables are removed from the environment of the processes the supervisor starts, but `docker inspect` and `docker exec` still see variables set on the container, so prefer a file:
+
+```yaml
+services:
+  expressvpn:
+    secrets:
+      - expressvpn_code
+secrets:
+  expressvpn_code:
+    file: ./expressvpn_code.txt
+```
 
 - Set `SERVER=smart` to let ExpressVPN choose the location. On startup, the supervisor waits briefly for the smart location to refresh before connecting.
 - Region IDs without a numeric suffix are retried with `-1` (for example `usa-new-york` resolves to `usa-new-york-1`).
@@ -456,7 +512,7 @@ Pass `-i <interface|ip>` to bind the check to a specific interface or source IP.
 
 ### VPN stuck reconnecting on Fedora (missing `tun0`)
 
-On some Fedora hosts, `/dev/net/tun` is mapped correctly but the host kernel does not automatically create `tun0`, so the container logs `VPN down (missing tun0 or not connected)`.
+On some Fedora hosts, `/dev/net/tun` is mapped correctly but the host kernel does not automatically create `tun0`, so the container logs `VPN down (no tun*/wg* interface or not connected)`.
 
 Create a persistent `tun0` on the host before starting the container:
 
@@ -484,7 +540,7 @@ The supervisor logs a hint and falls back to the `socat` metrics server. If bind
 
 ## Building
 
-Supported platforms are `linux/amd64` and `linux/arm64` (64-bit ARM only; 32-bit ARM is not supported because upstream ExpressVPN and `cloudflare-speed-cli` payloads do not provide those builds). Pinned upstream versions, commit SHAs and checksums are defined in `Dockerfile` and verified with `sha256sum -c -` during the image build.
+Supported platforms are `linux/amd64` and `linux/arm64` (64-bit ARM only; 32-bit ARM is not supported because upstream ExpressVPN and `cloudflare-speed-cli` payloads do not provide those builds). Pinned upstream versions, commit SHAs and checksums are defined in `Dockerfile` and verified with `sha256sum -c -` during the image build. The build also verifies the ExpressVPN installer PGP signature with the pinned release key, strips unused GUI, Qt Quick/QML, X11, browser and helper components, and sets `org.opencontainers.image.*` labels.
 
 `expressbuild.sh` loads one image for the host architecture by default:
 

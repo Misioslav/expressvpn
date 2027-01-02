@@ -12,13 +12,13 @@
 
 [[roles]]
 name = "admin"
-routes = ["GET /v1/status", "GET /v1/vpn/status", "GET /v1/vpn/settings", "POST /v1/vpn/settings", "GET /v1/servers", "GET /v1/ip", "GET /v1/publicip/ip", "GET /v1/dns", "GET /v1/dns/status", "GET /v1/dnsleak", "GET /v1/speedtest", "GET /v1/health", "POST /v1/connect", "POST /v1/disconnect"]
+routes = ["GET /v1/status", "GET /v1/vpn/status", "PUT /v1/vpn/status", "GET /v1/vpn/settings", "POST /v1/vpn/settings", "GET /v1/servers", "GET /v1/ip", "GET /v1/publicip/ip", "GET /v1/dns", "GET /v1/dns/status", "GET /v1/dnsleak", "GET /v1/speedtest", "GET /v1/health", "POST /v1/connect", "POST /v1/disconnect"]
 auth = "basic"
 username = "admin"
 password = "changeme"
 
 [[roles]]
 name = "api_user"
-routes = ["GET /v1/status", "POST /v1/connect", "POST /v1/disconnect"]
+routes = ["GET /v1/status", "GET /v1/vpn/status", "PUT /v1/vpn/status", "POST /v1/connect", "POST /v1/disconnect"]
 auth = "apikey"
 apikey = "your-secret-api-key"

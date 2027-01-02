@@ -640,26 +640,17 @@ def detect_vpn_interface():
     vpn_if = os.environ.get("METRICS_VPN_IF", "")
     if vpn_if:
         return vpn_if
-    if os.path.isdir(os.path.join(SYS_CLASS_NET, "tun0")):
-        return "tun0"
     try:
-        proc = subprocess.run(
-            ["ip", "-o", "link", "show"],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            text=True,
-            timeout=PROCESS_TIMEOUT_SECONDS,
-            check=False,
-        )
-        output = proc.stdout or ""
-    except (OSError, subprocess.SubprocessError):
-        output = ""
-    for line in output.splitlines():
-        if re.search(r"tun[0-9]+", line):
-            parts = line.split(": ")
-            if len(parts) >= 2:
-                return parts[1].strip()
-    return ""
+        names = os.listdir(SYS_CLASS_NET)
+    except OSError:
+        return ""
+    # "tunl0" is the kernel's IP-in-IP fallback device, not a VPN tunnel.
+    tunnels = [
+        name
+        for name in names
+        if re.match(r"(?!tunl)(?:tun|wg)", name) and os.path.isdir(os.path.join(SYS_CLASS_NET, name))
+    ]
+    return min(tunnels, key=lambda name: (name != "tun0", name), default="")
 
 
 def interface_is_up(base_path):

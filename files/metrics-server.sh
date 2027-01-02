@@ -44,7 +44,7 @@ valid_expected_path() {
 }
 
 main() {
-    local request_line method path version header req_path
+    local request_line method path header req_path
 
     # Match supervisor.py METRICS_PATH validation: safe absolute path ending in .cgi.
     if ! valid_expected_path "${EXPECTED_PATH}"; then
@@ -53,7 +53,7 @@ main() {
     fi
 
     request_line=$(read_request_line) || exit 0
-    IFS=' ' read -r method path version <<< "${request_line:-GET / HTTP/1.1}"
+    IFS=' ' read -r method path _ <<< "${request_line:-GET / HTTP/1.1}"
 
     # Consume headers
     while IFS= read -r header; do

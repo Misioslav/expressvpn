@@ -16,3 +16,5 @@ Network Trash Folder
 Temporary Items
 .apdisk
 *.icloudls
+__pycache__/
+*.py[cod]

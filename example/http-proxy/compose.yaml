@@ -1,0 +1,73 @@
+# Hardened HTTP proxy example.
+#
+# The ExpressVPN SOCKS5 listener binds to 127.0.0.1 inside the shared
+# network namespace only. The 3proxy sidecar shares that namespace
+# (network_mode: service:expressvpn), requires basic authentication, and
+# forwards HTTP CONNECT/absolute-URI requests to socks5://127.0.0.1:1080.
+# The HTTP proxy port is published on the host loopback interface only.
+#
+# Required environment (see .env.example): CODE, HTTP_PROXY_USER,
+# HTTP_PROXY_PASS. Copy .env.example to .env and replace every placeholder.
+
+services:
+  expressvpn:
+    image: misioslav/expressvpn:${EXPRESSVPN_IMAGE_TAG:-latest}
+    container_name: expressvpn
+    restart: unless-stopped
+    cap_add:
+      - NET_ADMIN
+      - SYS_PTRACE
+    devices:
+      - /dev/net/tun
+    environment:
+      CODE: ${CODE:?CODE is required}
+      SERVER: ${SERVER:-smart}
+      PROTOCOL: ${PROTOCOL:-lightwayudp}
+      ALLOW_LAN: ${ALLOW_LAN:-false}
+      LAN_CIDR: ${LAN_CIDR:-}
+      WHITELIST_DNS: ${WHITELIST_DNS:-}
+      # SOCKS is the internal hop to 3proxy: loopback-only inside the
+      # shared namespace, never published on the host.
+      SOCKS: "on"
+      SOCKS_IP: "127.0.0.1"
+      SOCKS_PORT: "1080"
+      # Control API and metrics stay off in this example: nothing else
+      # needs them, and not publishing them is safer than publishing
+      # unauthenticated plain-HTTP services by default.
+      CONTROL_SERVER: "off"
+      METRICS_PROMETHEUS: "off"
+    ports:
+      # 3proxy listens on 3128 inside this network namespace, so the
+      # port is published here. Host side is loopback-only by default.
+      - "127.0.0.1:${HTTP_PROXY_PORT:-3128}:3128"
+    volumes:
+      - expressvpn-state:/opt/expressvpn/etc
+
+  http-proxy:
+    # Busybox variant: the default 3proxy image has no shell, and the
+    # entrypoint script below needs /bin/sh to render its config from
+    # the environment and fail fast on missing/unsafe credentials.
+    # Pinned by version tag plus the canonical manifest-list digest.
+    image: 3proxy/3proxy:1.0.6.busybox@sha256:36b56442511f9e5f8e1782ddf35d4806de002181d80f9099d6beabd62432cafa
+    container_name: expressvpn-http-proxy
+    restart: unless-stopped
+    network_mode: service:expressvpn
+    depends_on:
+      expressvpn:
+        condition: service_healthy
+    environment:
+      HTTP_PROXY_USER: ${HTTP_PROXY_USER:?HTTP_PROXY_USER is required}
+      HTTP_PROXY_PASS: ${HTTP_PROXY_PASS:?HTTP_PROXY_PASS is required}
+    entrypoint: ["/bin/sh", "/entrypoint.sh"]
+    volumes:
+      - ./3proxy-entrypoint.sh:/entrypoint.sh:ro
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+
+volumes:
+  expressvpn-state:

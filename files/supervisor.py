@@ -37,6 +37,8 @@ INIT_SCRIPT_CANDIDATES = (
     "/etc/init.d/expressvpn",
 )
 SYS_NET_DIR = "/sys/class/net"
+DEFAULT_CODE_FILE = "/run/secrets/expressvpn_code"
+CODE_FILE_MAX_BYTES = 4096
 EXPRESSVPN_DIR = "/expressvpn"
 METRICS_HTTPD_LOG = "/tmp/metrics-httpd.log"
 METRICS_SOCAT_LOG = "/tmp/metrics-socat.log"
@@ -60,6 +62,14 @@ DEFAULT_BACKOFF_SCHEDULE = (0.5, 1.0, 2.0, 4.0, 8.0, 15.0)
 DEFAULT_SERVICE_FAILURE_THRESHOLD = 3
 DEFAULT_STABLE_UPTIME_SECONDS = 30.0
 DNS_CHAIN_NAME = "xvpn_dns_ip_exceptions"
+INBOUND_CHAIN_NAME = "xvpn_inbound"
+TUNNEL_IFACE_PATTERNS = ("tun+", "wg+")
+# "tunl0" is the kernel's IP-in-IP fallback device, not a VPN tunnel.
+TUNNEL_IFACE_RE = re.compile(r"^(?!tunl)(?:tun|wg)")
+DEFAULT_TUNNEL_VALIDATION_ATTEMPTS = 2
+TUNNEL_REMEDIATION_DELAY = 2.0
+BACKGROUND_ENABLE_ATTEMPTS = 3
+BACKGROUND_ENABLE_BACKOFF = (1.0, 2.0)
 
 
 def log(message: str) -> None:
@@ -205,6 +215,41 @@ def region_candidates(region: str) -> list[str]:
     if normalized != "smart" and not re.search(r"-[0-9]+$", normalized):
         candidates.append(f"{normalized}-1")
     return candidates
+
+
+def tunnel_interfaces(sys_net_dir: str | None = None) -> list[str]:
+    """Return present tun*/wg* interfaces, with tun0 first."""
+    base = SYS_NET_DIR if sys_net_dir is None else sys_net_dir
+    try:
+        names = os.listdir(base)
+    except OSError:
+        return []
+    found = [
+        name
+        for name in names
+        if TUNNEL_IFACE_RE.match(name) and os.path.isdir(os.path.join(base, name))
+    ]
+    return sorted(found, key=lambda name: (name != "tun0", name))
+
+
+def _read_code_file(path: str, source: str) -> str:
+    """Read an activation code file; log failures without paths or contents."""
+    try:
+        if not os.path.isfile(path):
+            log(f"{source} is not a readable regular file.")
+            return ""
+        with open(path, "rb") as fh:
+            raw = fh.read(CODE_FILE_MAX_BYTES + 1)
+        if len(raw) > CODE_FILE_MAX_BYTES:
+            log(f"{source} is too large to be an activation code.")
+            return ""
+        code = raw.decode("utf-8").strip()
+    except (OSError, UnicodeDecodeError) as exc:
+        log(f"Unable to read {source} ({type(exc).__name__}).")
+        return ""
+    if not code:
+        log(f"{source} is empty.")
+    return code
 
 
 def _has_ipv4_dns_whitelist(dns_list: str) -> bool:
@@ -617,6 +662,7 @@ class ExpressVPNRuntime:
         )
     )
     _init_service_name: str | None = None
+    _activation_code: str | None = field(default=None, repr=False)
 
     def __post_init__(self) -> None:
         self.target = os.environ.get("SERVER", "smart") or "smart"
@@ -788,7 +834,7 @@ class ExpressVPNRuntime:
         self.sync_desired_state()
         if self.desired_connected:
             return
-        tun_present = os.path.isdir(f"{SYS_NET_DIR}/tun0")
+        tun_present = bool(tunnel_interfaces())
         connected = self.check_connected()
         if connected or tun_present:
             log("Desired VPN state is disconnected while tunnel is active; disconnecting.")
@@ -831,18 +877,57 @@ class ExpressVPNRuntime:
     def wait_for_daemon(self) -> bool:
         return self.wait_for_condition(self.check_daemon, timeout=120.0, interval=2.0)
 
-    def enable_background(self) -> None:
-        try:
-            proc = _run_cmd(["expressvpnctl", "background", "enable"], timeout=10.0)
-            if proc.returncode != 0:
-                log("Unable to enable expressvpnctl background mode.")
-        except (OSError, subprocess.SubprocessError):
-            log("Unable to enable expressvpnctl background mode.")
+    def enable_background(self) -> bool:
+        for attempt in range(1, BACKGROUND_ENABLE_ATTEMPTS + 1):
+            try:
+                proc = _run_cmd(["expressvpnctl", "background", "enable"], timeout=10.0)
+                if proc.returncode == 0:
+                    return True
+                reason = f"exit code {proc.returncode}"
+            except (OSError, subprocess.SubprocessError) as exc:
+                reason = type(exc).__name__
+            log(
+                "Unable to enable expressvpnctl background mode "
+                f"(attempt {attempt}/{BACKGROUND_ENABLE_ATTEMPTS}, {reason})."
+            )
+            if attempt < BACKGROUND_ENABLE_ATTEMPTS:
+                delay = BACKGROUND_ENABLE_BACKOFF[min(attempt, len(BACKGROUND_ENABLE_BACKOFF)) - 1]
+                if self.stop_event.wait(delay):
+                    return False
+        log("Giving up on expressvpnctl background mode; continuing startup.")
+        return False
+
+    def load_activation_code(self) -> None:
+        """Resolve the activation code once and remove it from the environment.
+
+        Order: CODE_FILE, then the default secret file, then CODE. Every child
+        process started afterwards inherits an environment without either
+        variable.
+        """
+        if self._activation_code is not None:
+            return
+        env_code = os.environ.pop("CODE", "")
+        code_file = os.environ.pop("CODE_FILE", "").strip()
+        code = ""
+        if code_file:
+            code = _read_code_file(code_file, "CODE_FILE")
+            if code:
+                log("Using activation code from CODE_FILE.")
+        if not code and os.path.exists(DEFAULT_CODE_FILE):
+            code = _read_code_file(DEFAULT_CODE_FILE, DEFAULT_CODE_FILE)
+            if code:
+                log(f"Using activation code from {DEFAULT_CODE_FILE}.")
+        if not code and env_code:
+            code = env_code
+            if code_file:
+                log("Falling back to the CODE environment variable.")
+        self._activation_code = code
 
     def activate_account(self) -> None:
-        code = os.environ.get("CODE", "")
+        self.load_activation_code()
+        code = self._activation_code or ""
         if not code:
-            log("Activation code is required (CODE).")
+            log("Activation code is required (CODE_FILE or CODE).")
             raise SystemExit(1)
         if not self.wait_for_daemon():
             log("ExpressVPN daemon not responding; activation aborted.")
@@ -860,7 +945,7 @@ class ExpressVPNRuntime:
         finally:
             _remove_file_if_exists(Path(code_file))
 
-        output = _combined_output(proc)
+        output = _combined_output(proc).replace(code, "[redacted]")
         if proc.returncode != 0:
             if "already logged into account" in output.lower():
                 if output:
@@ -966,14 +1051,54 @@ class ExpressVPNRuntime:
             )
         if self.stop_event.is_set() or self.shutdown_signal is not None:
             return False
-        connected = self.wait_for_condition(self.check_connected, timeout=timeout, interval=interval)
+        connected = self.wait_for_condition(self.check_tunnel, timeout=timeout, interval=interval)
         if connected:
             self.last_connected = True
             self.ensure_dns_whitelist_position()
         else:
             self.last_connected = False
-            log(f"Timed out waiting for VPN connection after {timeout:.2f}s.")
+            log(
+                f"Timed out waiting for VPN connection after {timeout:.2f}s "
+                "(requires Connected state and a tun*/wg* interface)."
+            )
         return connected
+
+    def check_tunnel(self) -> bool:
+        return self.check_connected() and bool(tunnel_interfaces())
+
+    def validate_tunnel(
+        self,
+        target: str,
+        *,
+        still_wanted: Callable[[], bool] = lambda: True,
+    ) -> bool:
+        """Validate a new connection, reconnecting a bounded number of times.
+
+        Returns False when validation keeps failing, shutdown starts, or
+        ``still_wanted`` reports that the connection is no longer desired.
+        """
+        attempts = min(
+            10,
+            max(1, _parse_int_env("TUNNEL_VALIDATION_ATTEMPTS", DEFAULT_TUNNEL_VALIDATION_ATTEMPTS)),
+        )
+        connect_rc = 0
+        for attempt in range(1, attempts + 1):
+            if connect_rc == 0 and self.wait_for_connection():
+                return True
+            if self.stop_event.is_set() or self.shutdown_signal is not None or not still_wanted():
+                return False
+            if attempt == attempts:
+                break
+            log(
+                f"Tunnel validation failed (attempt {attempt}/{attempts}); "
+                "disconnecting and retrying."
+            )
+            self.disconnect_vpn()
+            if self.stop_event.wait(TUNNEL_REMEDIATION_DELAY) or not still_wanted():
+                return False
+            connect_rc, _ = self.connect_region(target)
+        log(f"Tunnel validation failed after {attempts} attempt(s).")
+        return False
 
     def apply_network_lock(self, *, strict: bool = True) -> bool:
         proc = _run_cmd(["bash", f"{EXPRESSVPN_DIR}/uname.sh"], timeout=10.0)
@@ -1108,18 +1233,31 @@ class ExpressVPNRuntime:
         self.apply_dns_whitelist()
 
     def allow_inbound_port(self, port: str) -> None:
+        """Accept inbound TCP on ``port``, but not through tunnel interfaces.
+
+        iptables allows one ``-i`` match per rule, so a dedicated chain returns
+        early for tun*/wg* traffic before its ACCEPT rules are reached.
+        """
         if shutil.which("iptables") is None:
             return
+
+        def iptables(*args: str) -> bool:
+            return _run_cmd(["iptables", *args], timeout=5.0).returncode == 0
+
         try:
-            check = _run_cmd(
-                ["iptables", "-C", "INPUT", "-p", "tcp", "--dport", str(port), "-j", "ACCEPT"],
-                timeout=5.0,
+            chain = INBOUND_CHAIN_NAME
+            ready = iptables("-S", chain) or iptables("-N", chain)
+            for pattern in TUNNEL_IFACE_PATTERNS:
+                rule = ("-i", pattern, "-j", "RETURN")
+                # Insert at the top so RETURN rules always precede ACCEPT rules.
+                ready = ready and (iptables("-C", chain, *rule) or iptables("-I", chain, "1", *rule))
+            accept = ("-p", "tcp", "--dport", str(port), "-j", "ACCEPT")
+            ready = ready and (iptables("-C", chain, *accept) or iptables("-A", chain, *accept))
+            ready = ready and (
+                iptables("-C", "INPUT", "-j", chain) or iptables("-I", "INPUT", "1", "-j", chain)
             )
-            if check.returncode != 0:
-                _run_cmd(
-                    ["iptables", "-I", "INPUT", "-p", "tcp", "--dport", str(port), "-j", "ACCEPT"],
-                    timeout=5.0,
-                )
+            if not ready:
+                log(f"Unable to configure inbound iptables rule for port {port}.")
         except (OSError, subprocess.SubprocessError):
             log(f"Unable to configure inbound iptables rule for port {port}.")
 
@@ -1145,7 +1283,7 @@ class ExpressVPNRuntime:
 
         resolved = self.connect_region_with_retries(server)
         # Strict initial connection: never enable Network Lock or continue healthy on timeout.
-        if not self.wait_for_connection():
+        if not self.validate_tunnel(resolved):
             if self.shutdown_signal is not None:
                 return
             log("Initial VPN connection failed; suppressing Network Lock and aborting startup.")
@@ -1518,7 +1656,7 @@ class ExpressVPNRuntime:
                 self._enforce_disconnected_locked()
                 return
 
-            tun_present = os.path.isdir(f"{SYS_NET_DIR}/tun0")
+            tun_present = bool(tunnel_interfaces())
             connected = self.check_connected()
             if connected and tun_present:
                 self.last_connected = True
@@ -1534,13 +1672,26 @@ class ExpressVPNRuntime:
                 return
 
         self.last_connected = False
-        log(f"VPN down (missing tun0 or not connected). Attempting reconnect to {self.target}...")
+        log(
+            "VPN down (no tun*/wg* interface or not connected). "
+            f"Attempting reconnect to {self.target}..."
+        )
         rc, _ = self.connect_region(self.target)
         self.sync_desired_state()
         if not self.desired_connected:
             self._enforce_disconnected()
             return
-        if rc == 0 and self.wait_for_connection():
+        def still_wanted() -> bool:
+            self.sync_desired_state()
+            return self.desired_connected
+
+        validated = rc == 0 and self.validate_tunnel(self.target, still_wanted=still_wanted)
+        if self.stop_event.is_set():
+            return
+        if not still_wanted():
+            self._enforce_disconnected()
+            return
+        if validated:
             self.sync_desired_state()
             if not self.desired_connected:
                 self._enforce_disconnected()
@@ -1659,6 +1810,8 @@ def main(argv: list[str] | None = None) -> int:
     preserve_unhealthy_state = False
     try:
         runtime.write_pid_file()
+        # Before any child process starts, so none inherits the activation code.
+        runtime.load_activation_code()
         runtime.restore_resolver()
         runtime.restart_service()
         if runtime.shutdown_signal is not None:

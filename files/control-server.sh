@@ -48,6 +48,8 @@ CONNECT_STATUS_CODE="200 OK"
 CONNECT_BODY=""
 DISCONNECT_STATUS_CODE="200 OK"
 DISCONNECT_BODY=""
+SET_STATUS_CODE="200 OK"
+SET_STATUS_BODY=""
 
 log() {
     echo "[control-server] $*" >&2
@@ -507,8 +509,18 @@ check_auth() {
     return 1
 }
 
+# "true" only for a deliberate disconnect (desired_connected is false). A missing
+# or unreadable state file means the VPN is meant to be connected.
+get_paused() {
+    local paused
+    paused=$(jq -r '.desired_connected == false' "$DESIRED_STATE_FILE" 2>/dev/null || true)
+    [[ "$paused" == "true" ]] || paused="false"
+    printf '%s' "$paused"
+}
+
 get_expressvpn_status() {
-    local status connected="false" server="" ip="" state=""
+    local status connected="false" server="" ip="" state="" paused
+    paused=$(get_paused)
     if status=$(expressvpnctl status 2>/dev/null); then
         state=$(timeout 3s expressvpnctl get connectionstate 2>/dev/null | trim || true)
         if [[ "$state" == "Connected" ]]; then
@@ -520,9 +532,11 @@ get_expressvpn_status() {
               --arg server "$server" \
               --arg ip "$ip" \
               --arg status "$status" \
-              '{connected: ($connected == "true"), server: $server, ip: $ip, status: $status}'
+              --argjson paused "$paused" \
+              '{connected: ($connected == "true"), server: $server, ip: $ip, status: $status, paused: $paused}'
     else
-        jq -n '{connected: false, server: "", ip: "", status: "ExpressVPN not running"}'
+        jq -n --argjson paused "$paused" \
+            '{connected: false, server: "", ip: "", status: "ExpressVPN not running", paused: $paused}'
     fi
 }
 
@@ -844,7 +858,43 @@ get_vpn_status() {
     if [[ "$connection_state" == "Connected" ]]; then
         state="running"
     fi
-    jq -n --arg status "$state" '{status: $status}'
+    jq -n --arg status "$state" --argjson paused "$(get_paused)" '{status: $status, paused: $paused}'
+}
+
+# Gluetun-compatible PUT /v1/vpn/status, applied through the same control
+# operations as POST /v1/connect and POST /v1/disconnect.
+set_vpn_status() {
+    local body="$1"
+    local requested target=""
+
+    SET_STATUS_CODE="200 OK"
+    SET_STATUS_BODY=""
+
+    # Slurp so that empty bodies and trailing JSON documents are rejected.
+    if ! printf '%s' "$body" | jq -es 'length == 1 and (.[0] | type == "object" and keys == ["status"]
+            and (.status == "running" or .status == "stopped"))' >/dev/null 2>&1; then
+        SET_STATUS_CODE="400 Bad Request"
+        SET_STATUS_BODY=$(jq -n --arg error 'Body must be {"status":"running"} or {"status":"stopped"}' \
+            '{success: false, error: $error}')
+        return 0
+    fi
+    requested=$(printf '%s' "$body" | jq -r '.status')
+
+    if [[ "$requested" == "running" ]]; then
+        target=$(jq -r 'if (.target | type) == "string" then .target else empty end' "$DESIRED_STATE_FILE" 2>/dev/null || true)
+        connect_server "${target:-${SERVER:-smart}}"
+        SET_STATUS_CODE="$CONNECT_STATUS_CODE"
+        SET_STATUS_BODY="$CONNECT_BODY"
+    else
+        disconnect_vpn
+        SET_STATUS_CODE="$DISCONNECT_STATUS_CODE"
+        SET_STATUS_BODY="$DISCONNECT_BODY"
+    fi
+
+    if [[ "$SET_STATUS_CODE" == "200 OK" ]]; then
+        SET_STATUS_BODY=$(jq -n --arg outcome "$requested" '{outcome: $outcome}')
+    fi
+    return 0
 }
 
 get_vpn_settings() {
@@ -1031,6 +1081,10 @@ handle_http_request() {
             ;;
         "GET /v1/vpn/status")
             http_response "200 OK" "application/json" "$(get_vpn_status)"
+            ;;
+        "PUT /v1/vpn/status")
+            set_vpn_status "$body"
+            http_response "${SET_STATUS_CODE}" "application/json" "${SET_STATUS_BODY}"
             ;;
         "GET /v1/vpn/settings")
             http_response "200 OK" "application/json" "$(get_vpn_settings)"

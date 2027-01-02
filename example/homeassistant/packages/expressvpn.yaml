@@ -1,0 +1,228 @@
+# ExpressVPN control API for Home Assistant.
+#
+# Needs CONTROL_SERVER=on and an API key role on the container. Routes are
+# denied unless listed, for example:
+#   CONTROL_AUTH_TYPE=api_key
+#   CONTROL_API_KEY=<key>
+#   CONTROL_AUTH_ROUTES=GET /v1/status,GET /v1/vpn/settings,POST /v1/vpn/settings,GET /v1/ip,GET /v1/speedtest,GET /v1/dnsleak,POST /v1/connect,POST /v1/disconnect
+# Put the same key in secrets.yaml as expressvpn_api_key, and replace
+# http://expressvpn:8000 below with an address Home Assistant can reach.
+
+rest:
+  - resource: http://expressvpn:8000/v1/status
+    headers:
+      X-API-Key: !secret expressvpn_api_key
+    scan_interval: 30
+    binary_sensor:
+      - name: ExpressVPN connected
+        unique_id: expressvpn_connected
+        device_class: connectivity
+        value_template: "{{ value_json.connected }}"
+      - name: ExpressVPN paused
+        unique_id: expressvpn_paused
+        icon: mdi:pause-circle-outline
+        value_template: "{{ value_json.paused }}"
+    sensor:
+      - name: ExpressVPN server
+        unique_id: expressvpn_server
+        icon: mdi:server-network
+        value_template: "{{ value_json.server }}"
+      - name: ExpressVPN VPN IP
+        unique_id: expressvpn_vpn_ip
+        icon: mdi:ip-network
+        value_template: "{{ value_json.ip }}"
+
+  - resource: http://expressvpn:8000/v1/vpn/settings
+    headers:
+      X-API-Key: !secret expressvpn_api_key
+    scan_interval: 300
+    sensor:
+      - name: ExpressVPN region
+        unique_id: expressvpn_region
+        icon: mdi:map-marker-radius
+        value_template: "{{ value_json.region }}"
+        json_attributes:
+          - protocol
+          - allow_lan
+
+  - resource: http://expressvpn:8000/v1/ip
+    headers:
+      X-API-Key: !secret expressvpn_api_key
+    scan_interval: 300
+    sensor:
+      - name: ExpressVPN public IP
+        unique_id: expressvpn_public_ip
+        icon: mdi:earth
+        value_template: "{{ value_json.ip }}"
+        json_attributes:
+          - country
+          - city
+          - organization
+
+rest_command:
+  expressvpn_connect:
+    url: http://expressvpn:8000/v1/connect
+    method: post
+    headers:
+      X-API-Key: !secret expressvpn_api_key
+    content_type: application/json
+    payload: "{{ {'server': server | default('smart', true)} | to_json }}"
+    timeout: 130
+  expressvpn_disconnect:
+    url: http://expressvpn:8000/v1/disconnect
+    method: post
+    headers:
+      X-API-Key: !secret expressvpn_api_key
+    timeout: 20
+  expressvpn_update_settings:
+    url: http://expressvpn:8000/v1/vpn/settings
+    method: post
+    headers:
+      X-API-Key: !secret expressvpn_api_key
+    content_type: application/json
+    payload: "{{ settings | to_json }}"
+    timeout: 20
+  expressvpn_speed_test:
+    url: http://expressvpn:8000/v1/speedtest
+    headers:
+      X-API-Key: !secret expressvpn_api_key
+    timeout: 150
+  expressvpn_dns_leak_test:
+    url: http://expressvpn:8000/v1/dnsleak
+    headers:
+      X-API-Key: !secret expressvpn_api_key
+    timeout: 45
+
+script:
+  expressvpn_connect:
+    alias: ExpressVPN connect
+    icon: mdi:vpn
+    description: Connect to an ExpressVPN region.
+    fields:
+      server:
+        name: Region
+        description: Region ID such as usa-new-york or uk-london, or smart.
+        default: smart
+        selector:
+          text:
+    sequence:
+      - action: rest_command.expressvpn_connect
+        data:
+          server: "{{ server }}"
+      - action: homeassistant.update_entity
+        target:
+          entity_id:
+            - binary_sensor.expressvpn_connected
+            - sensor.expressvpn_region
+
+template:
+  - button:
+      - name: ExpressVPN reconnect
+        unique_id: expressvpn_reconnect
+        icon: mdi:restart
+        press:
+          - action: script.expressvpn_connect
+            data:
+              server: "{{ states('sensor.expressvpn_region') if has_value('sensor.expressvpn_region') else 'smart' }}"
+      # Disconnecting pauses the container's auto-reconnect until the next
+      # connect, which the reconnect button or the connect script sends.
+      - name: ExpressVPN disconnect
+        unique_id: expressvpn_disconnect
+        icon: mdi:lan-disconnect
+        press:
+          - action: rest_command.expressvpn_disconnect
+          - action: homeassistant.update_entity
+            target:
+              entity_id: binary_sensor.expressvpn_connected
+      - name: ExpressVPN run speed test
+        unique_id: expressvpn_run_speed_test
+        icon: mdi:speedometer
+        press:
+          - event: expressvpn_run_speed_test
+      - name: ExpressVPN run DNS leak test
+        unique_id: expressvpn_run_dns_leak_test
+        icon: mdi:dns
+        press:
+          - event: expressvpn_run_dns_leak_test
+
+    select:
+      - name: ExpressVPN protocol
+        unique_id: expressvpn_protocol
+        icon: mdi:protocol
+        state: "{{ state_attr('sensor.expressvpn_region', 'protocol') }}"
+        options: "{{ ['auto', 'lightwayudp', 'lightwaytcp', 'openvpnudp', 'openvpntcp', 'wireguard'] }}"
+        select_option:
+          - action: rest_command.expressvpn_update_settings
+            data:
+              settings:
+                protocol: "{{ option }}"
+          - action: homeassistant.update_entity
+            target:
+              entity_id: sensor.expressvpn_region
+
+    switch:
+      - name: ExpressVPN LAN access
+        unique_id: expressvpn_lan_access
+        icon: mdi:lan
+        state: "{{ is_state_attr('sensor.expressvpn_region', 'allow_lan', 'true') }}"
+        turn_on:
+          - action: rest_command.expressvpn_update_settings
+            data:
+              settings:
+                allow_lan: true
+          - action: homeassistant.update_entity
+            target:
+              entity_id: sensor.expressvpn_region
+        turn_off:
+          - action: rest_command.expressvpn_update_settings
+            data:
+              settings:
+                allow_lan: false
+          - action: homeassistant.update_entity
+            target:
+              entity_id: sensor.expressvpn_region
+
+  # The speed and DNS leak tests take up to two minutes and 30 seconds, so they
+  # only run when their buttons are pressed, not on every poll or restart.
+  - triggers:
+      - trigger: event
+        event_type: expressvpn_run_speed_test
+    actions:
+      - action: rest_command.expressvpn_speed_test
+        response_variable: speed_test
+    sensor:
+      - name: ExpressVPN download
+        unique_id: expressvpn_download
+        unit_of_measurement: Mbit/s
+        device_class: data_rate
+        state_class: measurement
+        state: "{{ speed_test.content.download.mbps | round(1) if speed_test.status == 200 and speed_test.content.download is defined else none }}"
+      - name: ExpressVPN upload
+        unique_id: expressvpn_upload
+        unit_of_measurement: Mbit/s
+        device_class: data_rate
+        state_class: measurement
+        state: "{{ speed_test.content.upload.mbps | round(1) if speed_test.status == 200 and speed_test.content.upload is defined else none }}"
+      - name: ExpressVPN latency
+        unique_id: expressvpn_latency
+        unit_of_measurement: ms
+        device_class: duration
+        state_class: measurement
+        state: "{{ speed_test.content.idle_latency.median_ms | round(1) if speed_test.status == 200 and speed_test.content.idle_latency is defined else none }}"
+
+  - triggers:
+      - trigger: event
+        event_type: expressvpn_run_dns_leak_test
+    actions:
+      - action: rest_command.expressvpn_dns_leak_test
+        response_variable: dns_leak
+    sensor:
+      - name: ExpressVPN DNS leak test
+        unique_id: expressvpn_dns_leak_test
+        icon: mdi:dns
+        state: >-
+          {% set result = dns_leak.content if dns_leak.status == 200 else {} %}
+          {{ (result.conclusion or result.error or 'Failed') | truncate(250) if result is mapping else 'Failed' }}
+        attributes:
+          dns_servers: "{{ dns_leak.content.dns_servers_found | default([]) if dns_leak.content is mapping else [] }}"
+          tested_at: "{{ now().isoformat() }}"
